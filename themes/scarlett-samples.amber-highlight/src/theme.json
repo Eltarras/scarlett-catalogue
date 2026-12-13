@@ -1,0 +1,10 @@
+{
+  "apiVersion": 1,
+  "colors": {
+    "focusRing": "#FFB000"
+  },
+  "radii": {
+    "radiusMedium": 14,
+    "radiusLarge": 16
+  }
+}

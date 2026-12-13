@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "kind": "theme",
+  "apiVersion": 1,
+  "id": "scarlett-samples.amber-highlight",
+  "name": "Amber highlight",
+  "version": "1.0.0",
+  "theme": "theme.json",
+  "author": "Scarlett guide",
+  "description": "An amber highlight and rounder corners. Everything else is Scarlett Default. A sample from the theme guide."
+}

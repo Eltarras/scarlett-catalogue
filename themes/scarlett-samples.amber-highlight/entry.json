@@ -1,0 +1,30 @@
+{
+  "kind": "theme",
+  "id": "scarlett-samples.amber-highlight",
+  "owners": [
+    {
+      "github": 225860002,
+      "login": "Eltarras"
+    }
+  ],
+  "tags": [
+    "minimal"
+  ],
+  "licence": "CC-BY-4.0",
+  "source": null,
+  "status": "listed",
+  "sample": false,
+  "versions": [
+    {
+      "version": "1.0.0",
+      "file": "1.0.0/scarlett-samples.amber-highlight-1.0.0.scarlett-theme",
+      "sha256": "3c41ff44787c4de038841c5d67e994e26ad92448212ab48b3f495bfa7a7b548d",
+      "size": 520,
+      "requires": {
+        "scarlett": "0.2.6",
+        "api": 1
+      },
+      "repacked": true
+    }
+  ]
+}
