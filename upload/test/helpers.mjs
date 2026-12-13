@@ -135,6 +135,22 @@ export class FakeD1 {
     }
   }
 
+  // A submission's stored record, null when there is none.
+  record(id) {
+    try {
+      const row = this.sql.prepare("SELECT body FROM submissions WHERE id = ?").get(id);
+      return row ? JSON.parse(row.body) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // One column of a submission's row.
+  column(id, name) {
+    const row = this.sql.prepare("SELECT * FROM submissions WHERE id = ?").get(id);
+    return row ? row[name] : undefined;
+  }
+
   // Today's count under a name, 0 when there is none.
   count(name) {
     const day = new Date(this.clock.now).toISOString().slice(0, 10);

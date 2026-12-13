@@ -13,7 +13,7 @@ test("a good OIDC token reads the submission", async () => {
   const { id } = await sentSubmission(world, { tags: ["tv"], source: "https://example.com/x" });
   const response = await world.request("GET", `/intake/${id}`, { token: world.oidc() });
   assert.equal(response.status, 200);
-  const record = world.kv.json(`sub/${id}`);
+  const record = world.db.record(id);
   assert.deepEqual(await response.json(), {
     id, kind: "theme", owner: { discord: record.owner }, tags: ["tv"], source: "https://example.com/x", check_only: false,
     theme: { name: "my-theme.scarlett-theme", size: 10 }, shots: [{ type: "image/png", size: 4 }, { type: "image/jpeg", size: 3 }],
@@ -140,7 +140,7 @@ async function postResult(world, id, body) {
   return world.request("POST", `/intake/${id}/result`, { token: world.oidc(), body });
 }
 
-test("result: review posts to Discord, sets the wait key and deletes the bytes", async () => {
+test("result: review posts to Discord without a mention, marks the wait and deletes the bytes", async () => {
   const world = setup();
   const { id, session } = await sentSubmission(world);
   world.clock.now = START + 120_000;
@@ -149,7 +149,7 @@ test("result: review posts to Discord, sets the wait key and deletes the bytes",
   });
   assert.equal(response.status, 204);
   assert.ok(bytesGone(world, id));
-  assert.equal(world.kv.text("wait/maker.neon-night/1.2.0"), id);
+  assert.equal(world.db.column(id, "wait"), "maker.neon-night@1.2.0");
   const status = await (await world.request("GET", `/submissions/${id}`, { session })).json();
   assert.deepEqual(status, {
     id, state: "review", check_only: false, entry: "maker.neon-night", version: "1.2.0", report: "All checks passed.",
@@ -158,22 +158,31 @@ test("result: review posts to Discord, sets the wait key and deletes the bytes",
   const posts = world.web.to("POST", WEBHOOK);
   assert.equal(posts.length, 1);
   assert.equal(posts[0].body, JSON.stringify({
-    content: `**maker.neon-night** 1.2.0 was sent for review by <@${USER}>: ${PULL_URL}`,
-    allowed_mentions: { users: [USER] },
+    content: `\`maker.neon-night\` 1.2.0 was sent for review: ${PULL_URL}`,
+    allowed_mentions: { parse: [] },
   }));
+  assert.ok(!posts[0].body.includes(USER));
 });
 
-test("result: a theme name from the workflow is made inert", async () => {
+test("result: a second answer for the same submission is refused and posts nothing", async () => {
+  const world = setup();
+  const { id } = await sentSubmission(world);
+  const body = { ok: true, check_only: false, entry: "maker.x", version: "1.0", report: "", pull: PULL_URL, failed: false };
+  const answers = await Promise.all([postResult(world, id, body), postResult(world, id, body)]);
+  assert.deepEqual(answers.map((r) => r.status).sort(), [204, 404]);
+  assert.equal(world.web.to("POST", WEBHOOK).length, 1);
+});
+
+test("result: nothing the maker wrote is posted before the review", async () => {
   const world = setup();
   const { id } = await sentSubmission(world);
   await postResult(world, id, {
-    ok: true, check_only: false, entry: "maker.x", version: "1.0", report: "", pull: PULL_URL, failed: false,
+    ok: true, check_only: false, entry: "maker.x", version: "1.0", report: "@everyone look", pull: PULL_URL, failed: false,
     name: "@everyone [click](https://evil.example) `code` **bold**",
   });
   const { content, allowed_mentions } = JSON.parse(world.web.to("POST", WEBHOOK)[0].body);
-  assert.equal(content, `**everyone clickhttps//evil.example code bold** 1.0 was sent for review by <@${USER}>: ${PULL_URL}`);
-  assert.doesNotMatch(content.split("**")[1], /[@`[\]()*]|:\/\//);
-  assert.deepEqual(allowed_mentions, { users: [USER] });
+  assert.equal(content, `\`maker.x\` 1.0 was sent for review: ${PULL_URL}`);
+  assert.deepEqual(allowed_mentions, { parse: [] });
 });
 
 test("result: problems, no Discord post", async () => {
@@ -188,7 +197,7 @@ test("result: problems, no Discord post", async () => {
   assert.equal(status.pull, null);
   assert.ok(bytesGone(world, id));
   assert.equal(world.web.to("POST", WEBHOOK).length, 0);
-  assert.equal([...world.kv.map.keys()].some((k) => k.startsWith("wait/")), false);
+  assert.equal(world.db.column(id, "wait"), null);
 });
 
 test("result: a check-only run that passed, no Discord post", async () => {
@@ -227,7 +236,7 @@ test("result: invalid bodies are refused and change nothing", async () => {
   ]) {
     assert.equal((await postResult(world, id, body)).status, 400, JSON.stringify(body).slice(0, 80));
   }
-  assert.equal(world.kv.json(`sub/${id}`).state, "checking");
+  assert.equal(world.db.record(id).state, "checking");
   assert.ok(world.kv.has(`sub/${id}/theme`));
 });
 
@@ -235,7 +244,7 @@ test("result: a report of exactly 20000 characters is kept", async () => {
   const world = setup();
   const { id } = await sentSubmission(world);
   assert.equal((await postResult(world, id, { ok: false, report: "x".repeat(20000) })).status, 204);
-  assert.equal(world.kv.json(`sub/${id}`).report.length, 20000);
+  assert.equal(world.db.record(id).report.length, 20000);
 });
 
 test("result: a failing Discord post doesn't fail the request", async () => {
@@ -273,8 +282,8 @@ test("/published marks only what the index lists", async () => {
   const b = await inReview(world, "maker.beta", "2.0");
   const c = await inReview(world, "maker.gamma", "1.1");
   world.index = indexWith([
-    { kind: "theme", id: "maker.alpha", version: "1.0.0", earlier: [] },
-    { kind: "theme", id: "maker.beta", version: "1.0", earlier: [] },
+    { kind: "theme", id: "maker.alpha", name: "Alpha @everyone", author: "A. Maker <@1234567>", version: "1.0.0", earlier: [] },
+    { kind: "theme", id: "maker.beta", name: "Beta", author: "B", version: "1.0", earlier: [] },
     { kind: "theme", id: "maker.gamma", version: "1.2", earlier: [{ version: "1.1", sha256: "x" }] },
   ]);
   world.clock.now = START + 20 * 60_000;
@@ -286,17 +295,21 @@ test("/published marks only what the index lists", async () => {
   assert.equal(await state(a), "listed");
   assert.equal(await state(b), "review");
   assert.equal(await state(c), "listed");
-  assert.equal(world.kv.has("wait/maker.alpha/1.0.0"), false);
-  assert.equal(world.kv.has("wait/maker.beta/2.0"), true);
-  assert.equal(world.kv.has("wait/maker.gamma/1.1"), false);
+  assert.equal(world.db.column(a.id, "wait"), null);
+  assert.equal(world.db.column(b.id, "wait"), "maker.beta@2.0");
+  assert.equal(world.db.column(c.id, "wait"), null);
 
   const posts = world.web.to("POST", WEBHOOK).slice(before).map((p) => JSON.parse(p.body));
   assert.deepEqual(posts, [
-    { content: `**maker.alpha** 1.0.0 by <@${USER}> is now listed: https://eltarras.github.io/scarlett/themes/view.html?id=maker.alpha`,
-      allowed_mentions: { users: [USER] } },
-    { content: `**maker.gamma** 1.1 by <@${USER}> is now listed: https://eltarras.github.io/scarlett/themes/view.html?id=maker.gamma`,
-      allowed_mentions: { users: [USER] } },
+    // The name and the author are the catalogue's own, made inert; no account is mentioned.
+    { content: "**Alpha everyone** 1.0.0 by A. Maker 1234567 is now listed: https://eltarras.github.io/scarlett/themes/view.html?id=maker.alpha",
+      allowed_mentions: { parse: [] } },
+    { content: "**maker.gamma** 1.1 is now listed: https://eltarras.github.io/scarlett/themes/view.html?id=maker.gamma",
+      allowed_mentions: { parse: [] } },
   ]);
+  // Asked again, nothing is said twice.
+  assert.equal((await world.request("POST", "/published", { token: world.publishOidc() })).status, 204);
+  assert.equal(world.web.to("POST", WEBHOOK).length, before + 2);
   const [indexCall] = world.web.to("GET", "https://eltarras.github.io/scarlett-catalogue/v1/index.json");
   assert.match(indexCall.url, /\?fresh=\d+$/);
 
@@ -342,7 +355,7 @@ test("a key that isn't a PEM private key gives 502 and leaves the submission a d
   await uploadAll(world, session, id);
   const response = await world.request("POST", `/submissions/${id}/send`, { session });
   assert.equal(response.status, 502);
-  assert.equal(world.kv.json(`sub/${id}`).state, "draft");
+  assert.equal(world.db.record(id).state, "draft");
 });
 
 test("inert text keeps names readable", () => {

@@ -15,11 +15,11 @@ For the page (JSON, CORS for `SITE_ORIGIN` only, `Authorization: Bearer <session
 | `GET /config` | Whether uploads are open, the limits and size caps. |
 | `GET /login` | Sends the browser to Discord's sign-in. |
 | `GET /callback` | Discord sends the browser back here; it goes on to the upload page with `#session=…` or `#error=…`. |
-| `GET /me` | The signed-in name, uploads left today, and whether this account may upload. |
-| `POST /submissions` | Starts a submission from its description; answers its ID. Counts against the daily limits. |
+| `GET /me` | The signed-in name, themes left to send today, and whether this account may upload (if not, why). |
+| `POST /submissions` | Starts a submission from its description; answers its ID. Counts as an upload started. |
 | `PUT /submissions/<id>/theme` | The theme file's bytes. |
 | `PUT /submissions/<id>/shots/<n>` | Screenshot `n` (1 to 5). |
-| `POST /submissions/<id>/send` | Starts the checks. |
+| `POST /submissions/<id>/send` | Starts the checks. Counts against the daily limits. |
 | `GET /submissions/<id>` | Where the submission stands. |
 | `GET /submissions` | The account's last ten submissions. |
 
@@ -36,17 +36,32 @@ The full shapes are in the contract the page, the Worker and the workflow share.
 
 ## What it stores
 
-Submissions and their files are in one KV namespace, bound as `STORE`. The daily counts are in a D1 database, bound as `DB`, because a limit needs a count that two requests at the same moment can't both read as the same number; KV can't give that. The Worker makes its one table (`counters`) itself and clears days older than yesterday.
+The files wait in one KV namespace, bound as `STORE`. The submissions' records and the day's counts are in a D1 database, bound as `DB`: a limit needs a count that two requests at the same moment can't both read as the same number, and a submission's state must read the same for every request, and KV gives neither. The Worker makes its two tables itself and clears what is past its time on the first request of each day.
 
-| Key | What | Kept for |
+| Where | What | Kept for |
 | --- | --- | --- |
-| `sub/<id>` | The submission: an owner hash, the Discord ID (for the mention), the name, what was sent, the state and the result. | 30 days |
-| `sub/<id>/theme`, `sub/<id>/shot/<n>` | The files. | 1 day, or until the result arrives |
-| `own/<owner hash>/<time>-<id>` | The account's list of submissions. | 30 days |
-| D1 `counters`: `new:…`, `sent:…`, `check:…`, `once:<id>` | Today's counts: uploads started, themes sent for review, full checks, and that a submission is sent once. By owner hash and for everyone. | 2 days |
-| `wait/<entry>/<version>` | A submission waiting for its pull request to be merged. | 30 days |
+| KV `sub/<id>/theme`, `sub/<id>/shot/<n>` | The files. | 1 day, or until the result arrives |
+| D1 `submissions` | One row a submission: an owner hash, what was sent (file name and sizes, tags, source link), the state and the result. | 30 days |
+| D1 `counters`: `new:…`, `bytes:…`, `sent:…`, `check:…`, `once:<id>` | Today's counts: uploads started and their announced bytes, themes sent for review, full checks, and that a submission is sent once. By owner hash and for everyone. | 2 days |
 
-The owner hash is an HMAC of the Discord ID. The raw Discord ID is kept only in the submission's own record. The Discord access token is revoked as soon as the account is known and is never stored. Nothing is logged but the kind of an unexpected error.
+The owner hash is an HMAC of the Discord ID. The Discord ID and the Discord name are stored nowhere; they are in the signed session the browser holds for an hour. The Discord access token is revoked as soon as the account is known and is never stored. Nothing is logged but the kind of an unexpected error.
+
+The posts in the results channel never mention an account. When a theme is sent for review the post holds its ID, its version and the pull request's link, and nothing the maker wrote. When it is listed the post holds its name and its author's name as the catalogue lists them.
+
+### Removing someone's data
+
+A maker who asks to have their data removed gives a theme ID they sent, or signs in on the upload page and gives a submission's ID. In the dashboard, D1 → the database → Console:
+
+```sql
+SELECT DISTINCT owner FROM submissions WHERE body LIKE '%"entry":"maker.theme-id"%';
+DELETE FROM submissions WHERE owner = 'the hash from the line above';
+```
+
+Their files are gone within a day by themselves. What stays is what is public by design: a listed theme in the catalogue, with the owner hash in its `entry.json`, until the entry itself is removed there.
+
+### One origin for every page on the site
+
+The browser's rule for who may call the service is the origin, `https://eltarras.github.io`, and the session is kept in `sessionStorage` for that origin. Every GitHub Pages site under that name shares it (the app's site and the catalogue's own pages do). A page with a script injection anywhere under that origin could use a signed-in maker's session for the hour it lasts. Nothing to build now; a domain of the site's own would narrow it.
 
 ## Settings
 
@@ -56,9 +71,18 @@ Text variables:
 - `GITHUB_APP_CLIENT_ID`: the GitHub App's client ID.
 - `OPEN`: `"true"` lets everyone upload. Anything else lets only `TESTERS` upload.
 - `TESTERS`: optional. Discord IDs, separated by commas, who may upload while it isn't open.
-- Optional, with defaults in the code: `REPOSITORY`, `REPOSITORY_ID`, `WORKFLOW`, `PUBLISH_WORKFLOW`, `SITE_ORIGIN`, `UPLOAD_PAGE`, `INDEX_URL`, `DAILY_PER_ACCOUNT` (3 themes sent for review a day by one account), `DAILY_TOTAL` (50 by everyone), `DAILY_DRAFTS` (80 uploads started a day by everyone; see below).
+- Optional, with defaults in the code: `REPOSITORY`, `REPOSITORY_ID`, `WORKFLOW`, `PUBLISH_WORKFLOW`, `SITE_ORIGIN`, `UPLOAD_PAGE`, `INDEX_URL`, `DAILY_PER_ACCOUNT` (3 themes sent for review a day by one account), `DAILY_TOTAL` (50 by everyone), `DAILY_DRAFTS` (150 uploads started a day by everyone), `MIN_ACCOUNT_AGE_DAYS` (0, which is off; with 7, a Discord account must be a week old to upload; testers are never held back).
 
-The limits are counted when a theme is sent, not when an upload is started. A full check that submits nothing doesn't count against them: an account may have twice `DAILY_PER_ACCOUNT` of those a day, everyone together twice `DAILY_TOTAL`. An account may start three times `DAILY_PER_ACCOUNT` uploads a day. `DAILY_DRAFTS` is what keeps the service inside the free plan's 1,000 KV writes a day: an upload costs at most 8 writes before it is sent, 2 when it is sent and answered, 2 when it is listed, so 80 started and 50 listed is 80 × 8 + 80 × 2 + 50 × 2 = 900.
+The limits are counted when a theme is sent, not when an upload is started. A full check that submits nothing doesn't count against them: an account may have twice `DAILY_PER_ACCOUNT` of those a day, everyone together twice `DAILY_TOTAL`. An account may start three times `DAILY_PER_ACCOUNT` uploads a day.
+
+What keeps the service inside Cloudflare's free plan:
+
+- KV writes and deletes (1,000 a day each): an upload writes at most 6 keys, the theme and five screenshots, and they are deleted when its result arrives. `DAILY_DRAFTS` of 150 makes that at most 900 of each.
+- KV storage (1 GB): a theme is at most 1 MiB and a screenshot 2 MiB, so one upload is at most 11 MiB. One account may announce 24 MiB a day and everyone together 440 MiB; files are kept a day at most, so KV never holds more than 880 MiB.
+- D1 (100,000 rows written and 5 million read a day): an upload from start to listed writes about 25 rows, and reading a submission or the account's list reads at most ten.
+- Reading isn't limited for a signed-in account, on purpose: Workers' own 100,000 requests a day is reached long before D1's reads are, and a count for every read would cost a D1 write each, which runs out sooner. An account that isn't allowed to upload costs no storage call at all.
+
+What the free plan can't stop: anyone can use up the 100,000 requests a day with requests that need no sign-in, and enough accounts together (17 at the limits above) can use up a day's uploads started. `MIN_ACCOUNT_AGE_DAYS` makes the second one harder.
 
 Secrets (set as encrypted variables, never in `wrangler.toml`):
 

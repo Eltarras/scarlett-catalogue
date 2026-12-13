@@ -18,11 +18,11 @@ test("/config answers without a session", async () => {
   const response = await world.request("GET", "/config");
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
-    open: false, limits: { account: 3, total: 50 }, caps: { theme: 8388608, shot: 4194304, shots: 5 },
+    open: false, limits: { account: 3, total: 50 }, caps: { theme: 1048576, shot: 2097152, shots: 5 },
   });
   const open = setup({ env: { DAILY_PER_ACCOUNT: "5", DAILY_TOTAL: "9" } });
   assert.deepEqual(await (await open.request("GET", "/config")).json(), {
-    open: true, limits: { account: 5, total: 9 }, caps: { theme: 8388608, shot: 4194304, shots: 5 },
+    open: true, limits: { account: 5, total: 9 }, caps: { theme: 1048576, shot: 2097152, shots: 5 },
   });
 });
 
@@ -44,7 +44,9 @@ test("while closed only testers are allowed", async () => {
   const world = setup({ env: { OPEN: "false", TESTERS: ` ${OTHER_USER} , 5 ` } });
   const maker = await world.session(USER);
   const tester = await world.session(OTHER_USER, "Tester");
-  assert.deepEqual(await (await world.request("GET", "/me", { session: maker })).json(), { name: "Maker One", left: 0, allowed: false });
+  assert.deepEqual(await (await world.request("GET", "/me", { session: maker })).json(), {
+    name: "Maker One", left: 0, allowed: false, reason: "closed", message: "Uploading here isn't open to everyone yet. It opens soon.",
+  });
   // An account that isn't allowed costs no storage call.
   assert.equal(world.db.queries, 0);
   assert.equal((await (await world.request("GET", "/me", { session: tester })).json()).allowed, true);
@@ -65,7 +67,7 @@ test("OPEN must be exactly \"true\"", async () => {
   assert.equal((await world.request("POST", "/submissions", { session, body: submissionBody() })).status, 403);
 });
 
-test("POST /submissions counts first, then stores the record and the list key", async () => {
+test("POST /submissions counts first, then stores the record", async () => {
   const world = setup();
   const session = await world.session();
   const response = await world.request("POST", "/submissions", {
@@ -74,27 +76,84 @@ test("POST /submissions counts first, then stores the record and the list key", 
   assert.equal(response.status, 201);
   const { id } = await response.json();
   assert.match(id, /^[0-9a-f]{32}$/);
-  assert.equal(world.kv.writes, 2);
-  const record = world.kv.json(`sub/${id}`);
-  assert.equal(record.discord, USER);
+  // Nothing goes into KV until a file is uploaded.
+  assert.equal(world.kv.writes, 0);
+  const record = world.db.record(id);
   assert.match(record.owner, /^[0-9a-f]{64}$/);
   assert.equal(record.state, "draft");
   assert.equal(record.source, "https://example.com/theme");
   assert.equal(record.extra, undefined);
-  assert.equal(world.kv.map.get(`sub/${id}`).expiration, START / 1000 + 30 * 86400);
-  const own = [...world.kv.map.keys()].filter((k) => k.startsWith("own/"));
-  assert.equal(own.length, 1);
-  assert.match(own[0], new RegExp(`^own/${record.owner}/\\d{13}-${id}$`));
+  assert.equal(world.db.column(id, "owner"), record.owner);
+  assert.equal(world.db.column(id, "state"), "draft");
+  assert.equal(world.db.column(id, "wait"), null);
   // The counts are in D1, never in KV. A started upload isn't yet a theme sent.
   assert.equal(world.db.count("new:all"), 1);
   assert.equal(world.db.count(`new:${record.owner}`), 1);
   assert.equal(world.db.count("sent:all"), 0);
-  assert.equal([...world.kv.map.keys()].filter((k) => k.startsWith("day/")).length, 0);
-  // The raw Discord ID is in the record only.
-  for (const [key, item] of world.kv.map) {
-    if (key === `sub/${id}`) continue;
-    assert.ok(!key.includes(USER) && !new TextDecoder().decode(item.bytes).includes(USER), key);
-  }
+  assert.equal(world.db.count(`bytes:${record.owner}`), 17);
+  assert.equal(world.db.count("bytes:all"), 17);
+  // The Discord ID and the Discord name are stored nowhere: not in the record, not in a count's name.
+  const stored = JSON.stringify(world.db.sql.prepare("SELECT * FROM submissions").all())
+    + JSON.stringify(world.db.sql.prepare("SELECT * FROM counters").all());
+  assert.ok(!stored.includes(USER));
+  assert.ok(!stored.includes("Maker One"));
+  assert.equal(record.discord, undefined);
+  assert.equal(record.name, undefined);
+});
+
+test("a submission is kept for 30 days", async () => {
+  const world = setup();
+  const session = await world.session();
+  const id = await createDraft(world, session);
+  world.clock.now = START + 29 * 86400_000;
+  assert.equal((await world.request("GET", `/submissions/${id}`, { session: await world.session() })).status, 200);
+  world.clock.now = START + 30 * 86400_000 + 1000;
+  assert.equal((await world.request("GET", `/submissions/${id}`, { session: await world.session() })).status, 404);
+  // The first request of a new day clears what is past its time.
+  assert.equal(world.db.record(id), null);
+});
+
+test("what one account may store in a day is limited by the sizes it announces", async () => {
+  const world = setup({ env: { DAILY_PER_ACCOUNT: "10" } });
+  const session = await world.session();
+  const big = { shots: Array.from({ length: 5 }, () => ({ type: "image/png", size: 2 * 1024 * 1024 })) };
+  // Two uploads of 10 MiB and a bit fit in 24 MiB; a third doesn't, and it changes nothing.
+  await createDraft(world, session, big);
+  await createDraft(world, session, big);
+  const owner = world.db.sql.prepare("SELECT owner FROM submissions LIMIT 1").get().owner;
+  const before = world.db.count(`bytes:${owner}`);
+  const refused = await world.request("POST", "/submissions", { session, body: submissionBody(big) });
+  assert.equal(refused.status, 429);
+  assert.match((await refused.json()).message, /smaller screenshots/);
+  assert.equal(world.db.count(`bytes:${owner}`), before);
+  assert.equal(world.db.count(`new:${owner}`), 2);
+  assert.equal(world.db.count("new:all"), 2);
+  // A small one still fits.
+  await createDraft(world, session);
+});
+
+test("an account younger than MIN_ACCOUNT_AGE_DAYS can't upload; a tester can", async () => {
+  // A Discord ID starts with the time the account was made.
+  const made = (ms) => String((BigInt(ms) - 1420070400000n) << 22n);
+  const young = made(START - 6 * 86400_000);
+  const old = made(START - 8 * 86400_000);
+  const world = setup({ env: { MIN_ACCOUNT_AGE_DAYS: "7", TESTERS: "" } });
+  const refused = await world.request("POST", "/submissions", { session: await world.session(young), body: submissionBody() });
+  assert.equal(refused.status, 403);
+  const body = await refused.json();
+  assert.equal(body.error, "too-new");
+  assert.match(body.message, /7 days old/);
+  const me = await (await world.request("GET", "/me", { session: await world.session(young) })).json();
+  assert.equal(me.allowed, false);
+  assert.equal(me.reason, "too-new");
+  assert.equal(me.message, body.message);
+  assert.equal(world.db.queries, 0);
+  assert.equal((await world.request("POST", "/submissions", { session: await world.session(old), body: submissionBody() })).status, 201);
+  // Off unless it is set, and a tester is never held back by it.
+  const off = setup();
+  assert.equal((await off.request("POST", "/submissions", { session: await off.session(young), body: submissionBody() })).status, 201);
+  const tester = setup({ env: { MIN_ACCOUNT_AGE_DAYS: "7", TESTERS: young } });
+  assert.equal((await tester.request("POST", "/submissions", { session: await tester.session(young), body: submissionBody() })).status, 201);
 });
 
 test("POST /submissions refuses bad input", async () => {
@@ -159,7 +218,7 @@ test("the daily limit per account counts themes sent for review", async () => {
   const refused = await world.request("POST", `/submissions/${id}/send`, { session });
   assert.equal(refused.status, 429);
   assert.equal(await errorOf(refused), "limit");
-  assert.equal(world.kv.json(`sub/${id}`).state, "draft");
+  assert.equal(world.db.record(id).state, "draft");
   assert.equal((await (await world.request("GET", "/me", { session })).json()).left, 0);
   // Nothing was started for it, and it can be sent the next UTC day.
   assert.equal(world.web.to("POST", `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`).length, 3);
@@ -211,25 +270,27 @@ test("the daily limit for everyone counts themes sent for review", async () => {
   assert.equal(body.error, "limit");
   assert.match(body.message, /catalogue/);
   // The account's own count went back down with the refusal.
-  assert.equal(world.db.count(`sent:${world.kv.json(`sub/${id}`).owner}`), 0);
+  assert.equal(world.db.count(`sent:${world.db.record(id).owner}`), 0);
 });
 
 test("uploads started are limited too, before anything is stored", async () => {
   const world = setup({ env: { DAILY_PER_ACCOUNT: "1", DAILY_DRAFTS: "6" } });
   const session = await world.session();
   for (let i = 0; i < 3; i++) await createDraft(world, session);
-  const writes = world.kv.writes;
+  const rows = () => world.db.sql.prepare("SELECT COUNT(*) AS n FROM submissions").get().n;
   const refused = await world.request("POST", "/submissions", { session, body: submissionBody() });
   assert.equal(refused.status, 429);
   assert.match((await refused.json()).message, /started/);
-  assert.equal(world.kv.writes, writes);
+  assert.equal(rows(), 3);
   // Six in all (DAILY_DRAFTS): another account gets three, a third account none.
   const other = await world.session(OTHER_USER);
   for (let i = 0; i < 3; i++) await createDraft(world, other);
   const third = await world.request("POST", "/submissions", { session: await world.session("555555555555"), body: submissionBody() });
   assert.equal(third.status, 429);
   assert.match((await third.json()).message, /catalogue/);
-  assert.equal(world.kv.writes, writes + 6);
+  assert.equal(rows(), 6);
+  assert.equal(world.db.count("bytes:all"), 6 * 17);
+  assert.equal(world.kv.writes, 0);
 });
 
 test("requests at the same moment can't pass a limit", async () => {
@@ -240,8 +301,9 @@ test("requests at the same moment can't pass a limit", async () => {
     world.request("POST", "/submissions", { session, body: submissionBody() })));
   assert.equal(made.filter((r) => r.status === 201).length, 3);
   assert.equal(made.filter((r) => r.status === 429).length, 17);
-  assert.equal(world.kv.writes, 6);
+  assert.equal(world.db.sql.prepare("SELECT COUNT(*) AS n FROM submissions").get().n, 3);
   assert.equal(world.db.count("new:all"), 3);
+  assert.equal(world.db.count("bytes:all"), 3 * 17);
 
   // The three sent at once on an account that may send one a day: one starts the checks.
   const ids = await Promise.all(made.filter((r) => r.status === 201).map(async (r) => (await r.json()).id));
@@ -297,7 +359,7 @@ test("a count that fails half way leaves nothing raised and nothing started", as
   const session = await world.session();
   const id = await createDraft(world, session);
   await uploadAll(world, session, id);
-  const owner = world.kv.json(`sub/${id}`).owner;
+  const owner = world.db.record(id).owner;
   // Sending raises three counts, one call each: the third one fails.
   world.db.failOnce = 3;
   const failed = await world.request("POST", `/submissions/${id}/send`, { session });
@@ -306,7 +368,7 @@ test("a count that fails half way leaves nothing raised and nothing started", as
   assert.equal(world.db.count(`sent:${owner}`), 0);
   assert.equal(world.db.count("sent:all"), 0);
   assert.equal(world.web.to("POST", `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`).length, 0);
-  assert.equal(world.kv.json(`sub/${id}`).state, "draft");
+  assert.equal(world.db.record(id).state, "draft");
   assert.equal((await world.request("POST", `/submissions/${id}/send`, { session })).status, 202);
 
   // The same when an upload is started: the second count fails, the first is lowered, nothing is stored.
@@ -376,11 +438,17 @@ test("uploads are refused when they don't match what was announced", async () =>
 test("a too-large shot is refused with 413", async () => {
   const world = setup();
   const session = await world.session();
-  const id = await createDraft(world, session, { shots: [{ type: "image/png", size: 4 * 1024 * 1024 }] });
+  const id = await createDraft(world, session, { shots: [{ type: "image/png", size: 2 * 1024 * 1024 }] });
   const response = await world.request("PUT", `/submissions/${id}/shots/1`, {
-    session, body: new Uint8Array(1), headers: { "Content-Length": String(4 * 1024 * 1024 + 1), "Content-Type": "image/png" },
+    session, body: new Uint8Array(1), headers: { "Content-Length": String(2 * 1024 * 1024 + 1), "Content-Type": "image/png" },
   });
   assert.equal(response.status, 413);
+  // And when the page announces one: 2 MiB and a byte for a screenshot, 1 MiB and a byte for the theme.
+  for (const over of [{ shots: [{ type: "image/png", size: 2 * 1024 * 1024 + 1 }] }, { file: { name: "a.zip", size: 1024 * 1024 + 1 } }]) {
+    const refused = await world.request("POST", "/submissions", { session, body: submissionBody(over) });
+    assert.equal(refused.status, 413);
+    assert.match((await refused.json()).message, /MiB/);
+  }
 });
 
 test("a piece can be uploaded once only", async () => {
@@ -499,7 +567,7 @@ test("a GitHub error answers 502 and the submission can be sent again", async ()
   const failed = await world.request("POST", `/submissions/${id}/send`, { session });
   assert.equal(failed.status, 502);
   assert.equal(await errorOf(failed), "unavailable");
-  assert.equal(world.kv.json(`sub/${id}`).state, "draft");
+  assert.equal(world.db.record(id).state, "draft");
   fail = false;
   const retried = await world.request("POST", `/submissions/${id}/send`, { session });
   assert.equal(retried.status, 202);
@@ -513,7 +581,7 @@ test("an installation lookup error answers 502 too", async () => {
   const id = await createDraft(world, session);
   await uploadAll(world, session, id);
   assert.equal((await world.request("POST", `/submissions/${id}/send`, { session })).status, 502);
-  assert.equal(world.kv.json(`sub/${id}`).state, "draft");
+  assert.equal(world.db.record(id).state, "draft");
 });
 
 test("sending with a piece missing, or twice", async () => {

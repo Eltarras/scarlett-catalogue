@@ -3,15 +3,15 @@ name = "scarlett-upload"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 
-# Submissions and their files for a day.
+# The files, for a day.
 # Create the namespace in the dashboard (Storage & Databases > KV) or with
 # `wrangler kv namespace create STORE`, then put its ID here.
 [[kv_namespaces]]
 binding = "STORE"
 id = "REPLACE_WITH_THE_KV_NAMESPACE_ID"
 
-# The daily counts. Create the database in the dashboard (Storage & Databases > D1 SQL database) or with
-# `wrangler d1 create scarlett-upload`, then put its ID here. The Worker makes its own table.
+# The submissions' records and the daily counts. Create the database in the dashboard (Storage & Databases > D1 SQL database) or with
+# `wrangler d1 create scarlett-upload`, then put its ID here. The Worker makes its own tables.
 [[d1_databases]]
 binding = "DB"
 database_name = "scarlett-upload"

@@ -4,8 +4,12 @@
 //
 // What it never does: it never opens, unpacks or parses an uploaded file (files go straight from the request into KV
 // and straight back out); it never stores the Discord access token (it is revoked at once); it never stores the raw
-// Discord ID anywhere but the submission's own record; it never logs tokens, IDs or secrets; it never redirects
-// anywhere but UPLOAD_PAGE and Discord's sign-in page.
+// Discord ID or the Discord name at all (a submission carries a keyed hash of the ID); it never mentions a Discord
+// account in a post; it never logs tokens, IDs or secrets; it never redirects anywhere but UPLOAD_PAGE and Discord's
+// sign-in page.
+//
+// Where things are: the files wait in KV (binding STORE) for at most a day; the submissions' records and the day's
+// counts are in D1 (binding DB), which, unlike KV, answers every request with what the last one wrote.
 //
 // One file, no imports, web-standard APIs only, so it can be pasted into Cloudflare's editor as it is and tested with
 // `node --test`. The named export `__test` exists for the tests only.
@@ -23,12 +27,19 @@ const DEFAULTS = {
   INDEX_URL: "https://eltarras.github.io/scarlett-catalogue/v1/index.json",
   DAILY_PER_ACCOUNT: "3",
   DAILY_TOTAL: "50",
-  DAILY_DRAFTS: "80",
+  DAILY_DRAFTS: "150",
+  MIN_ACCOUNT_AGE_DAYS: "0",
 };
 
 const MiB = 1024 * 1024;
-// The catalogue's caps: tools/cat/fetch.py PACKAGE_CAP, tools/cat/pictures.py SHOT_MAX_SENT, Kind.max_shots.
-const CAPS = { theme: 8 * MiB, shot: 4 * MiB, shots: 5 };
+// Smaller than the catalogue's own caps (tools/cat/fetch.py PACKAGE_CAP 8 MiB, tools/cat/pictures.py SHOT_MAX_SENT
+// 4 MiB), because here the files wait in the free plan's 1 GB of KV: one upload is at most 1 + 5 × 2 = 11 MiB. A theme
+// is a few KiB of JSON, and the catalogue stores every screenshot as WebP of at most 1 MiB anyway.
+const CAPS = { theme: 1 * MiB, shot: 2 * MiB, shots: 5 };
+// What may be stored in a UTC day, by the sizes the page announces: by one account, and by everyone. Files are kept
+// for a day at most, so KV never holds more than two days of it: 2 × 440 = 880 MiB of the 1 GB.
+const ACCOUNT_BYTES = 24 * MiB;
+const DAY_BYTES = 440 * MiB;
 // The same list as tools/tags.txt. Keep the two in step.
 const TAGS = ["dark", "light", "colorful", "minimal", "blades", "layout", "high-contrast", "retro", "tv"];
 const MAX_TAGS = 4;
@@ -77,15 +88,16 @@ const SAY = {
   limitAccount: "You have sent as many themes as one account can today. You can send more tomorrow.",
   limitTotal: "The catalogue has taken as many themes as it can today. Try again tomorrow.",
   limitDrafts: "You have started as many uploads as one account can today. Try again tomorrow.",
+  limitBytes: "You have uploaded as much as one account can in a day. Try again tomorrow, or send smaller screenshots.",
   limitChecks: "You have had as many full checks as one account can today. The quick check on the page still works.",
   limitChecksTotal: "The catalogue has run as many full checks as it can today. The quick check on the page still works.",
   invalid: "The request wasn't what the upload service expects. Reload the page and try again.",
   kind: "Only themes can be sent here.",
   fileName: "The theme file needs a name ending in .scarlett-theme or .zip.",
-  themeTooLarge: "The theme file is larger than 8 MiB. A theme is a few KiB of JSON; zip only the theme's own folder.",
+  themeTooLarge: "The theme file is larger than 1 MiB. A theme is a few KiB of JSON; zip only the theme's own folder.",
   shotCount: "Add one to five screenshots.",
   shotType: "Screenshots must be PNG or JPEG pictures.",
-  shotTooLarge: "Each screenshot can be at most 4 MiB. Send a smaller picture.",
+  shotTooLarge: "Each screenshot can be at most 2 MiB. Send a smaller picture, or save it as JPEG.",
   tags: "Pick at most four tags from the list.",
   source: "The source link must start with https:// and be at most 200 characters long.",
   confirm: "Tick the three confirmations before sending.",
@@ -102,7 +114,7 @@ const SAY = {
 };
 
 // Module memory, kept between requests on the same isolate. Every entry has an expiry.
-const memory = { jwks: null, appKey: null, install: null, counters: null };
+const memory = { jwks: null, appKey: null, install: null, ready: null };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Entry point
@@ -175,6 +187,7 @@ function config(env) {
     perAccount: count("DAILY_PER_ACCOUNT"),
     total: count("DAILY_TOTAL"),
     drafts: count("DAILY_DRAFTS"),
+    minAgeDays: count("MIN_ACCOUNT_AGE_DAYS"),
   };
 }
 
@@ -380,8 +393,28 @@ async function ownerHash(c, discordId) {
   return hex(await hmac(secret(c, "OWNER_KEY"), "discord:" + discordId));
 }
 
-function isAllowed(c, discordId) {
-  return c.cfg.open || c.cfg.testers.has(discordId);
+// Why an account may not upload, or null when it may. Testers always may. Everyone else may once OPEN is "true" and,
+// when MIN_ACCOUNT_AGE_DAYS is set, once the account is that old. The age is read from the ID itself (a Discord ID
+// starts with the time it was made), so Discord is asked for nothing more.
+function barred(c, discordId) {
+  if (c.cfg.testers.has(discordId)) return null;
+  if (!c.cfg.open) return { error: "closed", message: SAY.closed };
+  if (c.cfg.minAgeDays > 0 && accountAgeDays(c, discordId) < c.cfg.minAgeDays) {
+    const days = c.cfg.minAgeDays === 1 ? "a day" : `${c.cfg.minAgeDays} days`;
+    return { error: "too-new", message: `Your Discord account is too new to upload here. It can once it is ${days} old.` };
+  }
+  return null;
+}
+
+const DISCORD_EPOCH_MS = 1420070400000;
+
+function accountAgeDays(c, discordId) {
+  try {
+    const made = Number(BigInt(discordId) >> 22n) + DISCORD_EPOCH_MS;
+    return (c.now() - made) / (24 * 60 * 60 * 1000);
+  } catch {
+    return 0;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -545,14 +578,16 @@ function configAnswer(c) {
 // every route that reads or writes a submission, before anything is read from storage.
 async function requireMaker(c) {
   const session = await requireSession(c);
-  if (!isAllowed(c, session.sub)) throw new Refusal(403, "closed", SAY.closed);
+  const bar = barred(c, session.sub);
+  if (bar) throw new Refusal(403, bar.error, bar.message);
   return session;
 }
 
 async function me(c) {
   const session = await requireSession(c);
   // An account that isn't allowed costs no storage call at all.
-  if (!isAllowed(c, session.sub)) return json(200, { name: session.name, left: 0, allowed: false });
+  const bar = barred(c, session.sub);
+  if (bar) return json(200, { name: session.name, left: 0, allowed: false, reason: bar.error, message: bar.message });
   const owner = await ownerHash(c, session.sub);
   const counts = await readCounts(c, [`sent:${owner}`, "sent:all"]);
   const left = Math.max(0, Math.min(c.cfg.perAccount - counts[`sent:${owner}`], c.cfg.total - counts["sent:all"]));
@@ -564,20 +599,22 @@ async function me(c) {
 // so every request that raises a count sees a number no other request saw: with a limit of 3, exactly three of any
 // number of simultaneous requests are let through. KV, where the files are, can't do that.
 //
-// A count is raised by one statement that only acts while the count is under its limit, so no count ever passes its
-// limit, not even for a moment. A request that needs several counts raises them one after the other, its own first
-// and the catalogue's last, and lowers what it raised when a later one refuses: an account at its own limit never
-// touches the count everyone shares. If a lowering is lost, a count stays too high, never too low.
+// A count is raised by one statement that only acts while the count stays within its limit, so no count ever passes
+// its limit, not even for a moment. A request that needs several counts raises them one after the other, its own
+// first and the catalogue's last, and lowers what it raised when a later one refuses: an account at its own limit
+// never touches the count everyone shares. If a lowering is lost, a count stays too high, never too low.
 //
-// Names, per UTC day: "new:<owner>", "new:all" (uploads started); "sent:<owner>", "sent:all" (themes sent for
-// review, the limits in DAILY_PER_ACCOUNT and DAILY_TOTAL); "check:<owner>", "check:all" (full checks that submit
-// nothing); "once:<submission>" (a submission is sent once).
+// Names, per UTC day: "new:<owner>", "new:all" (uploads started); "bytes:<owner>", "bytes:all" (what their files
+// may add up to); "sent:<owner>", "sent:all" (themes sent for review, the limits in DAILY_PER_ACCOUNT and
+// DAILY_TOTAL); "check:<owner>", "check:all" (full checks that submit nothing); "once:<submission>" (a submission is
+// sent once).
 
 // One account may start three times as many uploads as it may send themes (room for its full checks), and may have
-// twice as many full checks. Uploads started by everyone are capped by DAILY_DRAFTS, which is what keeps the service
-// inside Cloudflare's free 1,000 KV writes a day: an upload costs at most 8 writes before it is sent (its record, its
-// list key, the theme, five screenshots), 2 more when it is sent and answered, and 2 more when it is listed. With 80
-// uploads started and 50 themes listed that is 80 × 8 + 80 × 2 + 50 × 2 = 900. Raise DAILY_DRAFTS only with that sum.
+// twice as many full checks. Uploads started by everyone are capped by DAILY_DRAFTS, which with the byte limits is
+// what keeps the service inside Cloudflare's free plan for KV: an upload writes at most 6 keys (the theme and five
+// screenshots) and they are deleted when its result arrives, so 150 uploads are at most 900 of the 1,000 writes and
+// 900 of the 1,000 deletes a day. Raise DAILY_DRAFTS only with that sum. The records and counts are in D1, where a
+// day's work is a few thousand of the 100,000 rows that may be written.
 const DRAFTS_FACTOR = 3;
 const CHECKS_FACTOR = 2;
 
@@ -593,17 +630,20 @@ function database(c) {
   return db;
 }
 
-// The table is made on first use, and days older than yesterday are cleared, once a day for each running copy.
-async function counters(c) {
+// The tables are made on first use, and old days and old submissions are cleared, once a day for each running copy.
+async function ready(c) {
   const db = database(c);
   const day = utcDay(c);
-  if (memory.counters !== day) {
+  if (memory.ready !== day) {
     const keep = new Date(c.now() - 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     await db.batch([
       db.prepare("CREATE TABLE IF NOT EXISTS counters (day TEXT NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, name))"),
+      db.prepare("CREATE TABLE IF NOT EXISTS submissions (id TEXT PRIMARY KEY, owner TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL, wait TEXT, body TEXT NOT NULL)"),
+      db.prepare("CREATE INDEX IF NOT EXISTS submissions_owner ON submissions (owner, created)"),
       db.prepare("DELETE FROM counters WHERE day < ?").bind(keep),
+      db.prepare("DELETE FROM submissions WHERE created < ?").bind(seconds(c) - RECORD_SECONDS),
     ]);
-    memory.counters = day;
+    memory.ready = day;
   }
   return { db, day };
 }
@@ -612,42 +652,46 @@ function marks(count) {
   return Array(count).fill("?").join(", ");
 }
 
-// Raises one count by one if it is under its limit. True when it was raised.
-async function raise(db, day, name, limit) {
-  if (!(limit > 0)) return false;
+// Raises one count by `by` if that keeps it within its limit. True when it was raised.
+async function raise(db, day, name, limit, by) {
+  if (!(by > 0) || !(limit >= by)) return false;
   const results = await db.batch([
     db.prepare("INSERT OR IGNORE INTO counters (day, name, n) VALUES (?, ?, 0)").bind(day, name),
-    db.prepare("UPDATE counters SET n = n + 1 WHERE day = ? AND name = ? AND n < ? RETURNING n").bind(day, name, limit),
+    db.prepare("UPDATE counters SET n = n + ? WHERE day = ? AND name = ? AND n + ? <= ? RETURNING n").bind(by, day, name, by, limit),
   ]);
   const rows = results[1] && Array.isArray(results[1].results) ? results[1].results : [];
   return rows.length === 1;
 }
 
-// Raises every count in wants ([{ name, limit }]) by one, in that order, all or none. Gives { ok: true, day } or,
-// at the first count that is at its limit, { ok: false, over: name } with the earlier ones lowered again.
+// Raises every count in wants ([{ name, limit, by }], by is 1 when left out), in that order, all or none. Gives
+// { ok: true, day, raised } or, at the first count that has no room, { ok: false, over: name } with the earlier ones
+// lowered again.
 async function consume(c, wants) {
-  const { db, day } = await counters(c);
+  const { db, day } = await ready(c);
   const raised = [];
   try {
     for (const want of wants) {
-      if (!(await raise(db, day, want.name, want.limit))) {
-        if (raised.length) await giveBack(c, day, raised);
+      const by = want.by === undefined ? 1 : want.by;
+      if (!(await raise(db, day, want.name, want.limit, by))) {
+        await giveBack(c, day, raised);
         return { ok: false, over: want.name };
       }
-      raised.push(want.name);
+      raised.push({ name: want.name, by });
     }
   } catch (error) {
-    if (raised.length) await giveBack(c, day, raised);
+    await giveBack(c, day, raised);
     throw error;
   }
-  return { ok: true, day };
+  return { ok: true, day, raised };
 }
 
-// Lowers counts again, after a refusal or when what they were raised for didn't happen.
-async function giveBack(c, day, names) {
+// Lowers counts again ([{ name, by }]), after a refusal or when what they were raised for didn't happen.
+async function giveBack(c, day, raised) {
+  if (!raised.length) return;
   try {
-    await database(c).prepare(`UPDATE counters SET n = n - 1 WHERE day = ? AND n > 0 AND name IN (${marks(names.length)})`)
-      .bind(day, ...names).run();
+    const db = database(c);
+    await db.batch(raised.map((item) =>
+      db.prepare("UPDATE counters SET n = MAX(n - ?, 0) WHERE day = ? AND name = ?").bind(item.by, day, item.name)));
   } catch {
     console.log("upload service: a count couldn't be lowered again");
   }
@@ -655,7 +699,7 @@ async function giveBack(c, day, names) {
 
 // Today's counts for names, as { name: number }.
 async function readCounts(c, names) {
-  const { db, day } = await counters(c);
+  const { db, day } = await ready(c);
   const found = await db.prepare(`SELECT name, n FROM counters WHERE day = ? AND name IN (${marks(names.length)})`)
     .bind(day, ...names).all();
   const counts = Object.fromEntries(names.map((name) => [name, 0]));
@@ -744,11 +788,17 @@ async function createSubmission(c) {
   // counted here is uploads started; the limits on themes sent are counted when one is sent.
   const owner = await ownerHash(c, session.sub);
   const mine = `new:${owner}`;
+  const bytes = submission.file.size + submission.shots.reduce((sum, shot) => sum + shot.size, 0);
   const taken = await consume(c, [
     { name: mine, limit: c.cfg.perAccount * DRAFTS_FACTOR },
+    { name: `bytes:${owner}`, limit: ACCOUNT_BYTES, by: bytes },
     { name: "new:all", limit: c.cfg.drafts },
+    { name: "bytes:all", limit: DAY_BYTES, by: bytes },
   ]);
-  if (!taken.ok) throw new Refusal(429, "limit", taken.over === mine ? SAY.limitDrafts : SAY.limitTotal);
+  if (!taken.ok) {
+    const say = taken.over === mine ? SAY.limitDrafts : taken.over === `bytes:${owner}` ? SAY.limitBytes : SAY.limitTotal;
+    throw new Refusal(429, "limit", say);
+  }
 
   const now = seconds(c);
   const id = randomHex(16);
@@ -756,8 +806,6 @@ async function createSubmission(c) {
     v: 1,
     id,
     owner,
-    discord: session.sub,
-    name: session.name,
     ...submission,
     state: "draft",
     entry: null,
@@ -769,32 +817,54 @@ async function createSubmission(c) {
     sent: null,
     updated: now,
   };
-  // Two writes, one after the other: the record, then the account's list key. If the first fails nothing else is
-  // written; if the second fails the record is there but not listed, and expires. The files add one write each,
-  // sending one more.
-  await putRecord(c, record);
-  await c.env.STORE.put(`own/${owner}/${invertedTime(c)}-${id}`, "", { expiration: record.created + RECORD_SECONDS });
+  // One row in D1. The files add one KV write each.
+  try {
+    await putRecord(c, record);
+  } catch (error) {
+    await giveBack(c, taken.day, taken.raised);
+    throw error;
+  }
   return json(201, { id });
 }
 
-function invertedTime(c) {
-  return String(9999999999999 - c.now()).padStart(13, "0");
+// --- The records, in D1. One row a submission; "wait" is "<entry>@<version>" while its pull request is open.
+
+function waitOf(record) {
+  return record.state === "review" && record.entry && record.version ? `${record.entry}@${record.version}` : null;
 }
 
-// The record always expires 30 days after it was created, however often it is written.
-function putRecord(c, record) {
-  return c.env.STORE.put(`sub/${record.id}`, JSON.stringify(record), { expiration: record.created + RECORD_SECONDS });
+async function putRecord(c, record) {
+  const { db } = await ready(c);
+  await db.prepare("INSERT INTO submissions (id, owner, created, state, wait, body) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(record.id, record.owner, record.created, record.state, waitOf(record), JSON.stringify(record)).run();
+}
+
+// Writes the record's new state only if the stored one is still `from`. True when it was written: of two requests
+// that both try the same step, one gets true.
+async function moveRecord(c, record, from) {
+  const { db } = await ready(c);
+  const done = await db.prepare("UPDATE submissions SET state = ?, wait = ?, body = ? WHERE id = ? AND state = ? RETURNING id")
+    .bind(record.state, waitOf(record), JSON.stringify(record), record.id, from).all();
+  return Array.isArray(done.results) && done.results.length === 1;
+}
+
+function parseRecord(c, text) {
+  try {
+    const record = JSON.parse(text);
+    // Kept for 30 days; the daily clearing may come a little later than that.
+    if (!record || !Number.isSafeInteger(record.created) || record.created + RECORD_SECONDS < seconds(c)) return null;
+    return record;
+  } catch {
+    return null;
+  }
 }
 
 async function getRecord(c, id) {
   if (!SUBMISSION_ID_RE.test(id)) return null;
-  const text = await c.env.STORE.get(`sub/${id}`);
-  if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
+  const { db } = await ready(c);
+  const found = await db.prepare("SELECT body FROM submissions WHERE id = ?").bind(id).all();
+  const row = Array.isArray(found.results) ? found.results[0] : null;
+  return row && typeof row.body === "string" ? parseRecord(c, row.body) : null;
 }
 
 // Someone else's submission answers exactly as a missing one, so IDs can't be probed.
@@ -907,14 +977,14 @@ async function send(c, id) {
   try {
     run = await startWorkflow(c, id);
   } catch (error) {
-    await giveBack(c, taken.day, [once, mine, `${kind}:all`]);
+    await giveBack(c, taken.day, taken.raised);
     if (error instanceof Refusal) throw error;
     console.log("upload service: starting the workflow failed", error && error.name);
     throw new Refusal(502, "unavailable", SAY.unreachable);
   }
   const now = seconds(c);
   Object.assign(record, { state: "checking", sent: now, updated: now, run });
-  await putRecord(c, record);
+  await moveRecord(c, record, "draft");
   return json(202, { id, state: "checking" });
 }
 
@@ -947,9 +1017,11 @@ async function readSubmission(c, id) {
 async function listSubmissions(c) {
   const session = await requireMaker(c);
   const owner = await ownerHash(c, session.sub);
-  const listed = await c.env.STORE.list({ prefix: `own/${owner}/`, limit: LIST_LIMIT });
-  const ids = listed.keys.map((key) => key.name.slice(key.name.lastIndexOf("-") + 1)).filter((id) => SUBMISSION_ID_RE.test(id));
-  const records = await Promise.all(ids.map((id) => getRecord(c, id)));
+  // One query, the newest first. Nothing is listed from KV.
+  const { db } = await ready(c);
+  const found = await db.prepare("SELECT body FROM submissions WHERE owner = ? ORDER BY created DESC, id LIMIT ?")
+    .bind(owner, LIST_LIMIT).all();
+  const records = (Array.isArray(found.results) ? found.results : []).map((row) => parseRecord(c, row.body));
   const submissions = records.filter((record) => record && record.owner === owner).map((record) => statusOf(c, record));
   return json(200, { submissions });
 }
@@ -1265,18 +1337,17 @@ async function result(c, record) {
     pull: state === "review" ? body.pull : null,
     updated: now,
   });
+  // The answer is taken once: a second one for the same submission finds it no longer "checking".
+  if (!(await moveRecord(c, record, "checking"))) return errorJson(404, "not-found", SAY.notFound);
+  // The files have done their work. One that can't be deleted now expires within the day.
   const store = c.env.STORE;
-  const writes = [putRecord(c, record), store.delete(pieceKey(record.id, "theme"))];
-  record.shots.forEach((_, index) => writes.push(store.delete(pieceKey(record.id, "shot", index + 1))));
-  if (state === "review") {
-    writes.push(store.put(`wait/${body.entry}/${body.version}`, record.id,
-      { expirationTtl: RECORD_SECONDS, metadata: { id: record.id } }));
-  }
-  await Promise.all(writes);
+  const deletes = [store.delete(pieceKey(record.id, "theme"))];
+  record.shots.forEach((_, index) => deletes.push(store.delete(pieceKey(record.id, "shot", index + 1))));
+  await Promise.allSettled(deletes);
 
+  // Nobody has reviewed the theme yet, so nothing the maker wrote is posted: only the ID, the version and the link.
   if (state === "review") {
-    const title = inert(body.name || body.entry);
-    await postDiscord(c, record.discord, `**${title}** ${body.version} was sent for review by <@${record.discord}>: ${body.pull}`);
+    await postDiscord(c, `\`${body.entry}\` ${body.version} was sent for review: ${body.pull}`);
   }
   return empty(204);
 }
@@ -1287,36 +1358,28 @@ async function published(c) {
   const listed = await readIndex(c);
   if (!listed) return errorJson(502, "unavailable", "The published index couldn't be read.");
 
-  const store = c.env.STORE;
-  const matches = [];
-  let cursor;
-  for (let page = 0; page < 5 && matches.length < PUBLISHED_BATCH; page++) {
-    const result = await store.list({ prefix: "wait/", cursor });
-    for (const key of result.keys) {
-      const [, entry, version] = key.name.split("/");
-      if (listed.has(entry + "@" + version)) matches.push({ key: key.name, entry, version, id: key.metadata && key.metadata.id });
-      if (matches.length >= PUBLISHED_BATCH) break;
-    }
-    if (result.list_complete || !result.cursor) break;
-    cursor = result.cursor;
-  }
+  const { db } = await ready(c);
+  const found = await db.prepare("SELECT body FROM submissions WHERE wait IS NOT NULL ORDER BY created LIMIT 500").all();
+  const waiting = (Array.isArray(found.results) ? found.results : []).map((row) => parseRecord(c, row.body))
+    .filter((record) => record && record.state === "review" && listed.has(`${record.entry}@${record.version}`));
 
   // At most PUBLISHED_BATCH a call keeps within the free plan's subrequests; the rest wait for the next publish.
-  for (const match of matches) {
-    const id = SUBMISSION_ID_RE.test(match.id || "") ? match.id : await store.get(match.key);
-    const record = id ? await getRecord(c, id) : null;
-    if (record && record.state === "review") {
-      Object.assign(record, { state: "listed", updated: seconds(c) });
-      await putRecord(c, record);
-      await postDiscord(c, record.discord,
-        `**${inert(match.entry)}** ${match.version} by <@${record.discord}> is now listed: ${THEME_PAGE}${match.entry}`);
-    }
-    await store.delete(match.key);
+  const said = new Set();
+  for (const record of waiting.slice(0, PUBLISHED_BATCH)) {
+    const key = `${record.entry}@${record.version}`;
+    Object.assign(record, { state: "listed", updated: seconds(c) });
+    if (!(await moveRecord(c, record, "review")) || said.has(key)) continue;
+    said.add(key);
+    // The owner has merged it, so its name and its author's name, as the catalogue lists them, can be said.
+    const entry = listed.get(key);
+    const by = entry.author ? ` by ${inert(entry.author, 60)}` : "";
+    await postDiscord(c, `**${inert(entry.name || record.entry)}** ${record.version}${by} is now listed: ${THEME_PAGE}${record.entry}`);
   }
   return empty(204);
 }
 
-// Every "<entry id>@<version>" the index lists, the newest version and the earlier ones.
+// Every "<entry id>@<version>" the index lists, the newest version and the earlier ones, with the entry's name and
+// its author's name.
 async function readIndex(c) {
   try {
     const url = new URL(c.cfg.indexUrl);
@@ -1327,12 +1390,16 @@ async function readIndex(c) {
     const text = await readCappedText(response, INDEX_CAP);
     const index = text === null ? null : JSON.parse(text);
     if (!index || !Array.isArray(index.entries)) return null;
-    const listed = new Set();
+    const listed = new Map();
     for (const item of index.entries) {
       if (!item || typeof item.id !== "string") continue;
-      if (typeof item.version === "string") listed.add(item.id + "@" + item.version);
+      const said = {
+        name: typeof item.name === "string" ? item.name : "",
+        author: typeof item.author === "string" ? item.author : "",
+      };
+      if (typeof item.version === "string") listed.set(item.id + "@" + item.version, said);
       for (const earlier of Array.isArray(item.earlier) ? item.earlier : []) {
-        if (earlier && typeof earlier.version === "string") listed.add(item.id + "@" + earlier.version);
+        if (earlier && typeof earlier.version === "string") listed.set(item.id + "@" + earlier.version, said);
       }
     }
     return listed;
@@ -1355,16 +1422,16 @@ function inert(text, limit = 100) {
   return chars.length > limit ? chars.slice(0, limit - 1).join("").trimEnd() + "…" : flat;
 }
 
-async function postDiscord(c, discordId, content) {
+// A post in the results channel. It never mentions anyone: the catalogue doesn't say which Discord account a theme
+// came from.
+async function postDiscord(c, content) {
   const hook = c.env.DISCORD_WEBHOOK_URL;
   if (typeof hook !== "string" || !/^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\//.test(hook)) return;
-  if (!DISCORD_ID_RE.test(discordId || "")) return;
   try {
-    // Only the one maker may be mentioned, whatever the text holds.
     await c.fetch(hook, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content, allowed_mentions: { users: [discordId] } }),
+      body: JSON.stringify({ content, allowed_mentions: { parse: [] } }),
     });
   } catch {
     // A failed post never fails the request.
@@ -1379,7 +1446,7 @@ worker.__test = {
     memory.jwks = null;
     memory.appKey = null;
     memory.install = null;
-    memory.counters = null;
+    memory.ready = null;
   },
   memory,
   makeSession,
