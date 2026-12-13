@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Send a theme
+    url: https://eltarras.github.io/scarlett/themes/upload.html
+    about: Themes are sent on Scarlett's website, not here.
   - name: Something wrong in Scarlett itself
     url: https://github.com/Eltarras/scarlett/issues
     about: Faults and ideas for the launcher go to Scarlett's own repository.
