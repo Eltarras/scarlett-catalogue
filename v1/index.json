@@ -1,9 +1,70 @@
 {
   "schema": 1,
-  "sequence": 2,
-  "generated": "2026-12-13T13:28:56Z",
-  "commit": "c00c6cb09630a1b86fabfcc94e5f3e597fb24568",
+  "sequence": 3,
+  "generated": "2026-12-13T13:29:54Z",
+  "commit": "9aa434ec280643d4c2f732e312aa6c6cca1bab89",
   "featured": [],
-  "entries": [],
+  "entries": [
+    {
+      "kind": "theme",
+      "id": "scarlett-samples.deep-sea",
+      "name": "Deep Sea",
+      "author": "Scarlett guide",
+      "description": "Scarlett in deep blue with a sea-green accent, softer corners and a little slower motion. Tokens only: every screen keeps Scarlett Default's layout. A sample from the theme guide.",
+      "version": "1.0.0",
+      "added": "2026-12-13T13:29:38Z",
+      "published": "2026-12-13T13:29:38Z",
+      "file": {
+        "url": "https://eltarras.github.io/scarlett-catalogue/themes/scarlett-samples.deep-sea/1.0.0/scarlett-samples.deep-sea-1.0.0.scarlett-theme",
+        "size": 1081,
+        "sha256": "10537d60e327b19a56240d96ab3cfaf52f764b25f8b4d0809560f0e91b3cfff2"
+      },
+      "earlier": [],
+      "requires": {
+        "scarlett": "0.2.6",
+        "api": 1
+      },
+      "base": "scarlett.default",
+      "changes": {
+        "screens": 0,
+        "templates": 0,
+        "values": 32
+      },
+      "colors": {
+        "background": "#0B1320",
+        "surface": "#16233A",
+        "accent": "#4FD1C5",
+        "text": "#F4F7FB"
+      },
+      "thumb": {
+        "url": "https://eltarras.github.io/scarlett-catalogue/themes/scarlett-samples.deep-sea/shots/thumb.webp",
+        "width": 640,
+        "height": 400,
+        "sha256": "48bd13bf4b3c4c6d8c40c6b7f329eea48463ab42870bb105216487d3d430fb9f"
+      },
+      "screenshots": [
+        {
+          "url": "https://eltarras.github.io/scarlett-catalogue/themes/scarlett-samples.deep-sea/shots/1.webp",
+          "width": 1600,
+          "height": 1000,
+          "sha256": "f865819aa3cb234c7c56db2a8f5b0464193a469631c667afaff1270c1da95c22"
+        },
+        {
+          "url": "https://eltarras.github.io/scarlett-catalogue/themes/scarlett-samples.deep-sea/shots/2.webp",
+          "width": 1600,
+          "height": 1000,
+          "sha256": "99ae6e2ffdff8ac11e090ecaf0a5782e950bfa47f194dc1f154b039907ca49ba"
+        }
+      ],
+      "tags": [
+        "dark",
+        "colorful"
+      ],
+      "licence": "CC-BY-4.0",
+      "source": "https://github.com/Eltarras/scarlett/tree/main/docs/make/examples/themes/example.tokens",
+      "review": "checked",
+      "sample": true
+    }
+  ],
   "blocked": []
 }
