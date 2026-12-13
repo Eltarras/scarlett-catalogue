@@ -6,6 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
+        **The catalogue isn't taking themes yet.** Until it opens and its rules are published, a submission gets a short answer saying so and isn't checked.
+
         Scarlett's own checker reads your theme a minute or two after you press **Create**, and answers here with what it found. If it passes, a person looks at it before it is listed.
 
         To fix or change something afterwards, **edit this issue** and attach the new file: the checks run again.
