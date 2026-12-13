@@ -8,9 +8,11 @@
 #   open   only for an upload that passed and is to be listed. It can write, and runs nothing from the submission: it
 #          copies the checked files onto a branch, opens the pull request and sends the result back.
 # What isn't going to be listed leaves no trace in the run: no artifact, no job output, nothing in the log. A run's
-# log is public, and it shows every value a step is given in `env:`, so a report never travels that way unless it is
-# about to be a public pull request. Uploaded files become an artifact only then too; that one artifact is deleted
-# when the run ends (a run cancelled in between leaves it for its one day).
+# log is public, and it shows every value a step is given in `env:`, so no report ever travels that way. An upload
+# that passed and is to be listed goes to the second job as one artifact (its files, the result and the report),
+# which is deleted when the run ends (a run cancelled in between leaves it for its one day). Its report shows up in
+# public only as the text of its pull request; if no pull request is opened after all (the ID turns out to be
+# another account's), the report isn't in the log either.
 # Runs only while the repository variable UPLOAD_SERVICE holds the upload service's origin (https://…, no path).
 # The catalogue holds no secret for it: the service trusts GitHub's OIDC token for this workflow on main.
 name: Upload
@@ -42,10 +44,8 @@ jobs:
       id-token: write
     outputs:
       waiting: ${{ steps.fetch.outputs.waiting }}
-      # Set only for an upload that passed and is to be listed; result and report stay empty for every other one.
+      # Whether it passed and is to be listed. Nothing else about an upload is ever a job output.
       submit: ${{ steps.said.outputs.submit }}
-      result: ${{ steps.said.outputs.result }}
-      report: ${{ steps.said.outputs.report }}
     steps:
       - name: Check the submission ID and the service
         env:
@@ -161,9 +161,8 @@ jobs:
           python tools/catalogue.py prepare --kind theme --submission "$work/submission.json" --incoming "$work/in" \
             --repo . --out "$RUNNER_TEMP/out" --submitter-discord "$DISCORD" --owner-id "$OWNER" --road upload > /dev/null
 
-      # Builds the answer in files. Only an upload that passed and is to be listed is handed to the next job: its
-      # report is the text of a public pull request a moment later. For every other upload nothing but
-      # "submit=false" leaves this step, and nothing from the upload is printed.
+      # Builds the answer in files. Nothing but "submit=true" or "submit=false" leaves this step, and nothing from the
+      # upload is printed. An upload that passed and is to be listed goes on to the next job as the artifact below.
       - name: What the checks said
         id: said
         if: steps.fetch.outputs.waiting == 'true'
@@ -180,21 +179,14 @@ jobs:
           python tools/upload_answer.py --result "$out/result.json" --report "$out/report.md" \
             --said "$RUNNER_TEMP/said" --answer "$RUNNER_TEMP/answer.json" > "$RUNNER_TEMP/said.txt"
           if grep -qx 'submit=true' "$RUNNER_TEMP/said.txt"; then
-            # Only the few values the next job needs, and the start of the report: each must fit in an environment
-            # variable there (128 KiB at most).
-            jq -c '{ok, check_only, id, version, name}' "$out/result.json" > "$RUNNER_TEMP/slim.json"
-            [ "$(stat -c %s "$RUNNER_TEMP/slim.json")" -le 4096 ] || { echo "The result's values are too long."; exit 1; }
-            {
-              printf 'result=%s\n' "$(base64 -w0 "$RUNNER_TEMP/slim.json")"
-              printf 'report=%s\n' "$(head -c 80000 "$out/report.md" | base64 -w0)"
-              echo "submit=true"
-            } >> "$GITHUB_OUTPUT"
+            echo "submit=true" >> "$GITHUB_OUTPUT"
           else
             echo "submit=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # Only a submission that passed and is to be listed: these are the files the pull request shows a moment later.
-      # If the run is cancelled before the next job deletes it, it is gone after its one day.
+      # Only a submission that passed and is to be listed: the files the pull request shows a moment later, with the
+      # checks' result and report beside them. If the run is cancelled before the next job deletes it, it is gone
+      # after its one day.
       - if: steps.said.outputs.submit == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -280,29 +272,29 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Everything below reads what the check job left as data. Only what apply has checked again reaches a command
-      # line. The answer for the upload service is written to $RUNNER_TEMP/answer.json once it is final; without one
-      # the last step answers "failed". RESULT and REPORT are set only for an upload that is about to be a public
-      # pull request, so it does no harm that the log shows them.
-      - name: What the checks said
-        id: result
-        if: steps.what.outputs.mode == 'checked'
-        env:
-          RESULT: ${{ needs.check.outputs.result }}
-          REPORT: ${{ needs.check.outputs.report }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/said" "$RUNNER_TEMP/handed"
-          printf '%s' "$RESULT" | base64 -d > "$RUNNER_TEMP/handed/result.json" 2>/dev/null || : > "$RUNNER_TEMP/handed/result.json"
-          printf '%s' "$REPORT" | base64 -d > "$RUNNER_TEMP/handed/report.md" 2>/dev/null || : > "$RUNNER_TEMP/handed/report.md"
-          python tools/upload_answer.py --result "$RUNNER_TEMP/handed/result.json" --report "$RUNNER_TEMP/handed/report.md" \
-            --said "$RUNNER_TEMP/said" --answer "$RUNNER_TEMP/answer.json" >> "$GITHUB_OUTPUT"
-
-      - if: steps.result.outputs.submit == 'true'
+      # Everything below reads what the check job left as data: the artifact, and nothing else. Only what apply has
+      # checked again reaches a command line. The answer for the upload service is written to
+      # $RUNNER_TEMP/answer.json once it is final; without one the last step answers "failed".
+      - if: steps.what.outputs.mode == 'checked'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: submission
           path: ${{ runner.temp }}/out
+
+      # The result and the report are read from the artifact's files and never pass through `env:`, so this job's log
+      # holds nothing of the report even when no pull request is opened in the end.
+      - name: What the checks said
+        id: result
+        if: steps.what.outputs.mode == 'checked'
+        run: |
+          set -euo pipefail
+          umask 077
+          out="$RUNNER_TEMP/out"
+          for name in result.json report.md; do
+            [ -f "$out/$name" ] && [ ! -L "$out/$name" ] || { echo "The artifact holds no $name."; exit 1; }
+          done
+          python tools/upload_answer.py --result "$out/result.json" --report "$out/report.md" \
+            --said "$RUNNER_TEMP/said" --answer "$RUNNER_TEMP/answer.json" >> "$GITHUB_OUTPUT"
 
       - name: Put the checked files on a branch
         id: apply

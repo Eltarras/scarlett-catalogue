@@ -160,37 +160,52 @@ class UploadWorkflowTest(unittest.TestCase):
         self.assertEqual(set(last["env"]), {"SUBMISSION", "SERVICE"})
         self.assertIn("/intake/$SUBMISSION/result", last["run"])
 
-    def test_nothing_from_an_upload_is_a_value_in_env_before_it_is_to_be_listed(self):
-        # A run's log shows every value in a step's env.
+    def test_nothing_from_an_upload_is_a_value_in_env_or_a_job_output(self):
+        # A run's log shows every value in a step's env, in both jobs: a report never goes that way, whether or not a
+        # pull request is opened for it in the end.
+        self.assertEqual(set(self.jobs["check"]["outputs"]), {"waiting", "submit"})
         for step in self.jobs["check"]["steps"]:
             for name, value in (step.get("env") or {}).items():
-                with self.subTest(step=step.get("name"), name=name):
+                with self.subTest(job="check", step=step.get("name"), name=name):
                     self.assertNotIn("steps.", str(value))
                     self.assertNotIn("needs.", str(value))
-        handed = [step for step in self.jobs["open"]["steps"]
-                  if any("needs.check.outputs.re" in str(value) for value in (step.get("env") or {}).values())]
-        self.assertEqual(len(handed), 1)
-        self.assertEqual(condition(handed[0].get("if")), "steps.what.outputs.mode == 'checked'")
+        allowed = {"needs.check.result", "needs.check.outputs.waiting", "needs.check.outputs.submit"}
+        for step in self.jobs["open"]["steps"]:
+            for name, value in (step.get("env") or {}).items():
+                with self.subTest(job="open", step=step.get("name"), name=name):
+                    for used in re.findall(r"needs\.[A-Za-z0-9_.]+", str(value)):
+                        self.assertIn(used, allowed)
         what = [step for step in self.jobs["open"]["steps"] if step.get("id") == "what"][0]
         self.assertIn('[ "$SUBMIT" = "true" ]; then\n  mode=checked', what["run"])
         self.assertEqual(what["run"].count("mode=checked"), 1)
 
-    def test_the_check_job_hands_on_a_report_only_when_it_is_to_be_listed(self):
+    def test_the_second_job_reads_the_result_from_the_artifact(self):
+        steps = self.jobs["open"]["steps"]
+        download = [n for n, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/download-artifact@")]
+        result = [n for n, step in enumerate(steps) if step.get("id") == "result"]
+        self.assertEqual((len(download), len(result)), (1, 1))
+        self.assertLess(download[0], result[0])
+        for n in (download[0], result[0]):
+            self.assertEqual(condition(steps[n].get("if")), "steps.what.outputs.mode == 'checked'")
+        self.assertNotIn("env", steps[result[0]])
+        run = steps[result[0]]["run"]
+        self.assertIn('--result "$out/result.json" --report "$out/report.md"', run)
+        self.assertNotIn("base64", run)
+
+    def test_the_check_job_hands_on_one_word(self):
         said = [step for step in self.jobs["check"]["steps"] if step.get("id") == "said"][0]["run"]
-        writes = [line for line in said.splitlines() if "GITHUB_OUTPUT" in line]
-        self.assertEqual(len(writes), 2)
-        before, after = said.split("else\n", 1)
-        self.assertIn("grep -qx 'submit=true'", before)
-        self.assertIn("report=", before)
-        self.assertNotIn("report=", after)
-        self.assertNotIn("result=", after)
-        self.assertIn('echo "submit=false" >> "$GITHUB_OUTPUT"', after)
+        writes = [line.strip() for line in said.splitlines() if "GITHUB_OUTPUT" in line]
+        self.assertEqual(writes, ['echo "submit=true" >> "$GITHUB_OUTPUT"', 'echo "submit=false" >> "$GITHUB_OUTPUT"'])
         for step in self.jobs["check"]["steps"]:
             run = step.get("run", "")
             with self.subTest(step=step.get("name")):
                 self.assertNotIn("set -x", run)
                 self.assertNotIn("GITHUB_STEP_SUMMARY", run)
                 self.assertNotRegex(run, r"\bcat\b")
+        for step in self.jobs["open"]["steps"]:
+            with self.subTest(step=step.get("name")):
+                self.assertNotIn("set -x", step.get("run", ""))
+                self.assertNotIn("GITHUB_STEP_SUMMARY", step.get("run", ""))
 
     def test_only_a_submission_to_list_becomes_an_artifact(self):
         uploads = [step for step in self.all_steps() if str(step.get("uses", "")).startswith("actions/upload-artifact")]
