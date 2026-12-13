@@ -142,17 +142,55 @@ class UploadWorkflowTest(unittest.TestCase):
         self.assertEqual(self.workflow["permissions"], {})
         self.assertEqual(self.jobs["check"]["permissions"], {"contents": "read", "id-token": "write"})
 
-    def test_no_step_after_the_fetch_can_ask_for_a_token(self):
+    def test_only_the_last_step_after_the_fetch_can_ask_for_a_token(self):
         steps = self.jobs["check"]["steps"]
         fetch = [n for n, step in enumerate(steps) if step.get("id") == "fetch"]
         self.assertEqual(len(fetch), 1)
         later = [step for step in steps[fetch[0] + 1:] if "run" in step]
-        self.assertTrue(later)
-        for step in later:
+        self.assertGreater(len(later), 2)
+        for step in later[:-1]:
             env = step.get("env") or {}
             with self.subTest(step=step.get("name")):
                 self.assertEqual(env.get("ACTIONS_ID_TOKEN_REQUEST_URL"), "")
                 self.assertEqual(env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"), "")
+        # The one that may: it answers an upload that isn't to be listed, and is the job's last step.
+        last = steps[-1]
+        self.assertIs(last, later[-1])
+        self.assertEqual(condition(last.get("if")), "steps.said.outputs.submit == 'false'")
+        self.assertEqual(set(last["env"]), {"SUBMISSION", "SERVICE"})
+        self.assertIn("/intake/$SUBMISSION/result", last["run"])
+
+    def test_nothing_from_an_upload_is_a_value_in_env_before_it_is_to_be_listed(self):
+        # A run's log shows every value in a step's env.
+        for step in self.jobs["check"]["steps"]:
+            for name, value in (step.get("env") or {}).items():
+                with self.subTest(step=step.get("name"), name=name):
+                    self.assertNotIn("steps.", str(value))
+                    self.assertNotIn("needs.", str(value))
+        handed = [step for step in self.jobs["open"]["steps"]
+                  if any("needs.check.outputs.re" in str(value) for value in (step.get("env") or {}).values())]
+        self.assertEqual(len(handed), 1)
+        self.assertEqual(condition(handed[0].get("if")), "steps.what.outputs.mode == 'checked'")
+        what = [step for step in self.jobs["open"]["steps"] if step.get("id") == "what"][0]
+        self.assertIn('[ "$SUBMIT" = "true" ]; then\n  mode=checked', what["run"])
+        self.assertEqual(what["run"].count("mode=checked"), 1)
+
+    def test_the_check_job_hands_on_a_report_only_when_it_is_to_be_listed(self):
+        said = [step for step in self.jobs["check"]["steps"] if step.get("id") == "said"][0]["run"]
+        writes = [line for line in said.splitlines() if "GITHUB_OUTPUT" in line]
+        self.assertEqual(len(writes), 2)
+        before, after = said.split("else\n", 1)
+        self.assertIn("grep -qx 'submit=true'", before)
+        self.assertIn("report=", before)
+        self.assertNotIn("report=", after)
+        self.assertNotIn("result=", after)
+        self.assertIn('echo "submit=false" >> "$GITHUB_OUTPUT"', after)
+        for step in self.jobs["check"]["steps"]:
+            run = step.get("run", "")
+            with self.subTest(step=step.get("name")):
+                self.assertNotIn("set -x", run)
+                self.assertNotIn("GITHUB_STEP_SUMMARY", run)
+                self.assertNotRegex(run, r"\bcat\b")
 
     def test_only_a_submission_to_list_becomes_an_artifact(self):
         uploads = [step for step in self.all_steps() if str(step.get("uses", "")).startswith("actions/upload-artifact")]
