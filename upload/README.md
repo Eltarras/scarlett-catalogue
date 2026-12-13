@@ -36,14 +36,14 @@ The full shapes are in the contract the page, the Worker and the workflow share.
 
 ## What it stores
 
-Everything is in one KV namespace, bound as `STORE`.
+Submissions and their files are in one KV namespace, bound as `STORE`. The daily counts are in a D1 database, bound as `DB`, because a limit needs a count that two requests at the same moment can't both read as the same number; KV can't give that. The Worker makes its one table (`counters`) itself and clears days older than yesterday.
 
 | Key | What | Kept for |
 | --- | --- | --- |
 | `sub/<id>` | The submission: an owner hash, the Discord ID (for the mention), the name, what was sent, the state and the result. | 30 days |
 | `sub/<id>/theme`, `sub/<id>/shot/<n>` | The files. | 1 day, or until the result arrives |
 | `own/<owner hash>/<time>-<id>` | The account's list of submissions. | 30 days |
-| `day/<date>/all`, `day/<date>/<owner hash>` | Today's counts. | 2 days |
+| D1 `counters`: `new:…`, `sent:…`, `check:…`, `once:<id>` | Today's counts: uploads started, themes sent for review, full checks, and that a submission is sent once. By owner hash and for everyone. | 2 days |
 | `wait/<entry>/<version>` | A submission waiting for its pull request to be merged. | 30 days |
 
 The owner hash is an HMAC of the Discord ID. The raw Discord ID is kept only in the submission's own record. The Discord access token is revoked as soon as the account is known and is never stored. Nothing is logged but the kind of an unexpected error.
@@ -56,7 +56,9 @@ Text variables:
 - `GITHUB_APP_CLIENT_ID`: the GitHub App's client ID.
 - `OPEN`: `"true"` lets everyone upload. Anything else lets only `TESTERS` upload.
 - `TESTERS`: optional. Discord IDs, separated by commas, who may upload while it isn't open.
-- Optional, with defaults in the code: `REPOSITORY`, `REPOSITORY_ID`, `WORKFLOW`, `PUBLISH_WORKFLOW`, `SITE_ORIGIN`, `UPLOAD_PAGE`, `INDEX_URL`, `DAILY_PER_ACCOUNT` (3), `DAILY_TOTAL` (50).
+- Optional, with defaults in the code: `REPOSITORY`, `REPOSITORY_ID`, `WORKFLOW`, `PUBLISH_WORKFLOW`, `SITE_ORIGIN`, `UPLOAD_PAGE`, `INDEX_URL`, `DAILY_PER_ACCOUNT` (3 themes sent for review a day by one account), `DAILY_TOTAL` (50 by everyone), `DAILY_DRAFTS` (80 uploads started a day by everyone; see below).
+
+The limits are counted when a theme is sent, not when an upload is started. A full check that submits nothing doesn't count against them: an account may have twice `DAILY_PER_ACCOUNT` of those a day, everyone together twice `DAILY_TOTAL`. An account may start three times `DAILY_PER_ACCOUNT` uploads a day. `DAILY_DRAFTS` is what keeps the service inside the free plan's 1,000 KV writes a day: an upload costs at most 8 writes before it is sent, 2 when it is sent and answered, 2 when it is listed, so 80 started and 50 listed is 80 × 8 + 80 × 2 + 50 × 2 = 900.
 
 Secrets (set as encrypted variables, never in `wrangler.toml`):
 
@@ -76,7 +78,7 @@ The GitHub App needs the Actions: write permission on the catalogue repository, 
 node --test upload/test/
 ```
 
-Node 26 or later. No packages to install. The tests play Discord, GitHub and the catalogue's index with a fake `fetch`, and KV with an in-memory copy.
+Node 26 or later. No packages to install. The tests play Discord, GitHub and the catalogue's index with a fake `fetch`, KV with an in-memory copy, and D1 with Node's own SQLite.
 
 ## Deploying
 

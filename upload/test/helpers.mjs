@@ -1,5 +1,6 @@
 // Shared set-up for the Worker's tests: an in-memory KV, a fake web that plays Discord, GitHub and the catalogue's
 // index, RSA keys for the GitHub App and for GitHub's OIDC tokens, and a clock the tests move.
+import { DatabaseSync } from "node:sqlite";
 import { generateKeyPairSync, createPrivateKey, sign as nodeSign, createPublicKey, verify as nodeVerify } from "node:crypto";
 import worker from "../worker.js";
 
@@ -68,6 +69,83 @@ export function verifyAppJwt(jwt) {
 }
 
 export { createPrivateKey, createPublicKey };
+
+// --- D1 with the parts of its API the Worker uses, on Node's own SQLite. Like D1 it runs one statement at a time
+// and a batch as one transaction.
+
+class FakeStatement {
+  constructor(db, text, values) {
+    this.db = db;
+    this.text = text;
+    this.values = values;
+  }
+
+  bind(...values) {
+    return new FakeStatement(this.db, this.text, values);
+  }
+
+  execute() {
+    const statement = this.db.sql.prepare(this.text);
+    if (/^\s*select|\breturning\b/i.test(this.text)) {
+      return { success: true, meta: { changes: 0 }, results: statement.all(...this.values).map((row) => ({ ...row })) };
+    }
+    const info = statement.run(...this.values);
+    return { success: true, meta: { changes: Number(info.changes) }, results: [] };
+  }
+
+  async run() {
+    this.db.called();
+    return this.execute();
+  }
+
+  async all() {
+    return this.run();
+  }
+}
+
+export class FakeD1 {
+  constructor(clock) {
+    this.clock = clock;
+    this.sql = new DatabaseSync(":memory:");
+    this.queries = 0;
+    this.fail = false;
+    this.failOnce = 0; // fail the call with this number (counted from the next one), once
+  }
+
+  called() {
+    this.queries++;
+    if (this.failOnce && --this.failOnce === 0) throw new Error("D1_ERROR: the test failed this one call");
+    if (this.fail) throw new Error("D1_ERROR: the test turned the database off");
+  }
+
+  prepare(text) {
+    return new FakeStatement(this, text, []);
+  }
+
+  async batch(statements) {
+    this.called();
+    this.sql.exec("BEGIN");
+    try {
+      const results = statements.map((statement) => statement.execute());
+      this.sql.exec("COMMIT");
+      return results;
+    } catch (error) {
+      this.sql.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  // Today's count under a name, 0 when there is none.
+  count(name) {
+    const day = new Date(this.clock.now).toISOString().slice(0, 10);
+    try {
+      const row = this.sql.prepare("SELECT n FROM counters WHERE day = ? AND name = ?").get(day, name);
+      return row ? row.n : 0;
+    } catch {
+      return 0;
+    }
+  }
+}
 
 // --- In-memory KV with the parts of the Workers KV API the Worker uses.
 
@@ -208,9 +286,11 @@ export function setup({ env: extra = {}, index = indexWith([]) } = {}) {
   __test.reset();
   const clock = { now: START };
   const kv = new FakeKV(clock);
+  const db = new FakeD1(clock);
   const web = new FakeWeb();
   const env = {
     STORE: kv,
+    DB: db,
     DISCORD_CLIENT_ID: "111111111111111111",
     DISCORD_CLIENT_SECRET: "discord-client-secret-value",
     GITHUB_APP_CLIENT_ID: "Iv23liTESTCLIENT",
@@ -237,7 +317,7 @@ export function setup({ env: extra = {}, index = indexWith([]) } = {}) {
     () => jsonResponse(200, { workflow_run_id: 42, run_url: "x", html_url: RUN_URL }));
   web.on("GET", "https://token.actions.githubusercontent.com/.well-known/jwks", () => jsonResponse(200, JWKS));
   // The catalogue's index.
-  const world = { clock, kv, web, env, index };
+  const world = { clock, kv, db, web, env, index };
   web.on("GET", "https://eltarras.github.io/scarlett-catalogue/v1/index.json", () => jsonResponse(200, world.index));
 
   world.request = async (method, path, { headers = {}, body, session, token, origin } = {}) => {
@@ -303,10 +383,10 @@ export async function uploadAll(world, session, id, { shots = SHOT_BYTES, types 
   }
 }
 
-export async function sentSubmission(world, overrides = {}) {
-  const session = await world.session();
+export async function sentSubmission(world, overrides = {}, files = {}, user = USER) {
+  const session = await world.session(user);
   const id = await createDraft(world, session, overrides);
-  await uploadAll(world, session, id);
+  await uploadAll(world, session, id, files);
   const response = await world.request("POST", `/submissions/${id}/send`, { session });
   if (response.status !== 202) throw new Error("send " + response.status + " " + (await response.text()));
   return { session, id };

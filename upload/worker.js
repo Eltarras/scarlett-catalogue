@@ -23,6 +23,7 @@ const DEFAULTS = {
   INDEX_URL: "https://eltarras.github.io/scarlett-catalogue/v1/index.json",
   DAILY_PER_ACCOUNT: "3",
   DAILY_TOTAL: "50",
+  DAILY_DRAFTS: "80",
 };
 
 const MiB = 1024 * 1024;
@@ -49,7 +50,6 @@ const SESSION_SECONDS = 60 * 60;
 const STATE_SECONDS = 10 * 60;
 const RECORD_SECONDS = 30 * 24 * 60 * 60;
 const BYTES_SECONDS = 24 * 60 * 60;
-const COUNTER_SECONDS = 2 * 24 * 60 * 60;
 const CHECKING_TIMEOUT_SECONDS = 30 * 60;
 const CLOCK_SKEW_SECONDS = 60;
 const JWKS_SECONDS = 60 * 60;
@@ -76,6 +76,9 @@ const SAY = {
   notFound: "There is no submission with that ID on your account.",
   limitAccount: "You have sent as many themes as one account can today. You can send more tomorrow.",
   limitTotal: "The catalogue has taken as many themes as it can today. Try again tomorrow.",
+  limitDrafts: "You have started as many uploads as one account can today. Try again tomorrow.",
+  limitChecks: "You have had as many full checks as one account can today. The quick check on the page still works.",
+  limitChecksTotal: "The catalogue has run as many full checks as it can today. The quick check on the page still works.",
   invalid: "The request wasn't what the upload service expects. Reload the page and try again.",
   kind: "Only themes can be sent here.",
   fileName: "The theme file needs a name ending in .scarlett-theme or .zip.",
@@ -99,7 +102,7 @@ const SAY = {
 };
 
 // Module memory, kept between requests on the same isolate. Every entry has an expiry.
-const memory = { jwks: null, appKey: null, install: null };
+const memory = { jwks: null, appKey: null, install: null, counters: null };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Entry point
@@ -171,6 +174,7 @@ function config(env) {
     indexUrl: text("INDEX_URL"),
     perAccount: count("DAILY_PER_ACCOUNT"),
     total: count("DAILY_TOTAL"),
+    drafts: count("DAILY_DRAFTS"),
   };
 }
 
@@ -537,32 +541,132 @@ function configAnswer(c) {
   });
 }
 
+// The maker of a page request: signed in, and allowed to upload (everyone when OPEN, else only TESTERS). Checked on
+// every route that reads or writes a submission, before anything is read from storage.
+async function requireMaker(c) {
+  const session = await requireSession(c);
+  if (!isAllowed(c, session.sub)) throw new Refusal(403, "closed", SAY.closed);
+  return session;
+}
+
 async function me(c) {
   const session = await requireSession(c);
+  // An account that isn't allowed costs no storage call at all.
+  if (!isAllowed(c, session.sub)) return json(200, { name: session.name, left: 0, allowed: false });
   const owner = await ownerHash(c, session.sub);
-  const counts = await readCounts(c, owner);
-  const left = Math.max(0, Math.min(c.cfg.perAccount - counts.account, c.cfg.total - counts.total));
-  return json(200, { name: session.name, left, allowed: isAllowed(c, session.sub) });
+  const counts = await readCounts(c, [`sent:${owner}`, "sent:all"]);
+  const left = Math.max(0, Math.min(c.cfg.perAccount - counts[`sent:${owner}`], c.cfg.total - counts["sent:all"]));
+  return json(200, { name: session.name, left, allowed: true });
 }
 
 // --- Daily limits.
-// KV is eventually consistent and has no atomic increment, so these counts are approximate: two requests at the same
-// moment, or at different Cloudflare locations, can both read the same count. The limits are a brake, not a wall.
+// The counts live in a D1 database (the binding DB). D1 runs one statement at a time and a batch is one transaction,
+// so every request that raises a count sees a number no other request saw: with a limit of 3, exactly three of any
+// number of simultaneous requests are let through. KV, where the files are, can't do that.
+//
+// A count is raised by one statement that only acts while the count is under its limit, so no count ever passes its
+// limit, not even for a moment. A request that needs several counts raises them one after the other, its own first
+// and the catalogue's last, and lowers what it raised when a later one refuses: an account at its own limit never
+// touches the count everyone shares. If a lowering is lost, a count stays too high, never too low.
+//
+// Names, per UTC day: "new:<owner>", "new:all" (uploads started); "sent:<owner>", "sent:all" (themes sent for
+// review, the limits in DAILY_PER_ACCOUNT and DAILY_TOTAL); "check:<owner>", "check:all" (full checks that submit
+// nothing); "once:<submission>" (a submission is sent once).
+
+// One account may start three times as many uploads as it may send themes (room for its full checks), and may have
+// twice as many full checks. Uploads started by everyone are capped by DAILY_DRAFTS, which is what keeps the service
+// inside Cloudflare's free 1,000 KV writes a day: an upload costs at most 8 writes before it is sent (its record, its
+// list key, the theme, five screenshots), 2 more when it is sent and answered, and 2 more when it is listed. With 80
+// uploads started and 50 themes listed that is 80 × 8 + 80 × 2 + 50 × 2 = 900. Raise DAILY_DRAFTS only with that sum.
+const DRAFTS_FACTOR = 3;
+const CHECKS_FACTOR = 2;
 
 function utcDay(c) {
   return new Date(c.now()).toISOString().slice(0, 10);
 }
 
-async function readCounts(c, owner) {
-  const day = utcDay(c);
-  const [total, account] = await Promise.all([c.env.STORE.get(`day/${day}/all`), c.env.STORE.get(`day/${day}/${owner}`)]);
-  return { day, total: toCount(total), account: toCount(account) };
+function database(c) {
+  const db = c.env.DB;
+  if (!db || typeof db.prepare !== "function" || typeof db.batch !== "function") {
+    throw new Refusal(500, "not-configured", SAY.notConfigured);
+  }
+  return db;
 }
 
-function toCount(value) {
-  const number = Number.parseInt(value || "0", 10);
-  return Number.isSafeInteger(number) && number > 0 ? number : 0;
+// The table is made on first use, and days older than yesterday are cleared, once a day for each running copy.
+async function counters(c) {
+  const db = database(c);
+  const day = utcDay(c);
+  if (memory.counters !== day) {
+    const keep = new Date(c.now() - 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    await db.batch([
+      db.prepare("CREATE TABLE IF NOT EXISTS counters (day TEXT NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, name))"),
+      db.prepare("DELETE FROM counters WHERE day < ?").bind(keep),
+    ]);
+    memory.counters = day;
+  }
+  return { db, day };
 }
+
+function marks(count) {
+  return Array(count).fill("?").join(", ");
+}
+
+// Raises one count by one if it is under its limit. True when it was raised.
+async function raise(db, day, name, limit) {
+  if (!(limit > 0)) return false;
+  const results = await db.batch([
+    db.prepare("INSERT OR IGNORE INTO counters (day, name, n) VALUES (?, ?, 0)").bind(day, name),
+    db.prepare("UPDATE counters SET n = n + 1 WHERE day = ? AND name = ? AND n < ? RETURNING n").bind(day, name, limit),
+  ]);
+  const rows = results[1] && Array.isArray(results[1].results) ? results[1].results : [];
+  return rows.length === 1;
+}
+
+// Raises every count in wants ([{ name, limit }]) by one, in that order, all or none. Gives { ok: true, day } or,
+// at the first count that is at its limit, { ok: false, over: name } with the earlier ones lowered again.
+async function consume(c, wants) {
+  const { db, day } = await counters(c);
+  const raised = [];
+  try {
+    for (const want of wants) {
+      if (!(await raise(db, day, want.name, want.limit))) {
+        if (raised.length) await giveBack(c, day, raised);
+        return { ok: false, over: want.name };
+      }
+      raised.push(want.name);
+    }
+  } catch (error) {
+    if (raised.length) await giveBack(c, day, raised);
+    throw error;
+  }
+  return { ok: true, day };
+}
+
+// Lowers counts again, after a refusal or when what they were raised for didn't happen.
+async function giveBack(c, day, names) {
+  try {
+    await database(c).prepare(`UPDATE counters SET n = n - 1 WHERE day = ? AND n > 0 AND name IN (${marks(names.length)})`)
+      .bind(day, ...names).run();
+  } catch {
+    console.log("upload service: a count couldn't be lowered again");
+  }
+}
+
+// Today's counts for names, as { name: number }.
+async function readCounts(c, names) {
+  const { db, day } = await counters(c);
+  const found = await db.prepare(`SELECT name, n FROM counters WHERE day = ? AND name IN (${marks(names.length)})`)
+    .bind(day, ...names).all();
+  const counts = Object.fromEntries(names.map((name) => [name, 0]));
+  for (const row of Array.isArray(found.results) ? found.results : []) {
+    if (Number.isSafeInteger(row.n) && row.n > 0) counts[row.name] = row.n;
+  }
+  return counts;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Submissions
 
 // --- Creating a submission
 
@@ -633,14 +737,18 @@ function validSource(source) {
 }
 
 async function createSubmission(c) {
-  const session = await requireSession(c);
-  if (!isAllowed(c, session.sub)) throw new Refusal(403, "closed", SAY.closed);
+  const session = await requireMaker(c);
   const submission = validateSubmission(await readJsonBody(c.request, JSON_BODY_CAP));
 
+  // The counts are raised before anything is stored, so a request over a limit writes nothing at all. What is
+  // counted here is uploads started; the limits on themes sent are counted when one is sent.
   const owner = await ownerHash(c, session.sub);
-  const counts = await readCounts(c, owner);
-  if (counts.account >= c.cfg.perAccount) throw new Refusal(429, "limit", SAY.limitAccount);
-  if (counts.total >= c.cfg.total) throw new Refusal(429, "limit", SAY.limitTotal);
+  const mine = `new:${owner}`;
+  const taken = await consume(c, [
+    { name: mine, limit: c.cfg.perAccount * DRAFTS_FACTOR },
+    { name: "new:all", limit: c.cfg.drafts },
+  ]);
+  if (!taken.ok) throw new Refusal(429, "limit", taken.over === mine ? SAY.limitDrafts : SAY.limitTotal);
 
   const now = seconds(c);
   const id = randomHex(16);
@@ -661,14 +769,11 @@ async function createSubmission(c) {
     sent: null,
     updated: now,
   };
-  const store = c.env.STORE;
-  // Four writes: two counters, the record and the account's list key. The files add one each, sending one more.
-  await Promise.all([
-    store.put(`day/${counts.day}/all`, String(counts.total + 1), { expirationTtl: COUNTER_SECONDS }),
-    store.put(`day/${counts.day}/${owner}`, String(counts.account + 1), { expirationTtl: COUNTER_SECONDS }),
-    putRecord(c, record),
-    store.put(`own/${owner}/${invertedTime(c)}-${id}`, "", { expiration: record.created + RECORD_SECONDS }),
-  ]);
+  // Two writes, one after the other: the record, then the account's list key. If the first fails nothing else is
+  // written; if the second fails the record is there but not listed, and expires. The files add one write each,
+  // sending one more.
+  await putRecord(c, record);
+  await c.env.STORE.put(`own/${owner}/${invertedTime(c)}-${id}`, "", { expiration: record.created + RECORD_SECONDS });
   return json(201, { id });
 }
 
@@ -710,7 +815,7 @@ function pieceKey(id, piece, number) {
 }
 
 async function putPiece(c, id, piece, number) {
-  const session = await requireSession(c);
+  const session = await requireMaker(c);
   const record = await ownRecord(c, session, id);
   if (record.state !== "draft") throw new Refusal(409, "already-sent", SAY.notDraft);
 
@@ -762,7 +867,7 @@ async function cancelStream(value) {
 // --- Sending
 
 async function send(c, id) {
-  const session = await requireSession(c);
+  const session = await requireMaker(c);
   const record = await ownRecord(c, session, id);
   if (record.state !== "draft") throw new Refusal(409, "already-sent", SAY.notDraft);
 
@@ -776,11 +881,33 @@ async function send(c, id) {
     if (!present) throw new Refusal(409, "missing", SAY.missing);
   }
 
-  // The record is written only after the workflow started, so a GitHub error leaves it a draft that can be sent again.
+  // The limits are counted here, where a theme with all its files is really sent. A full check that submits nothing
+  // has its own, wider limits and doesn't count against the themes the catalogue takes in a day. "once" lets one
+  // submission start the checks once, however many requests ask at the same moment.
+  const once = `once:${id}`;
+  const kind = record.check_only === true ? "check" : "sent";
+  const factor = record.check_only === true ? CHECKS_FACTOR : 1;
+  const mine = `${kind}:${record.owner}`;
+  const taken = await consume(c, [
+    { name: once, limit: 1 },
+    { name: mine, limit: c.cfg.perAccount * factor },
+    { name: `${kind}:all`, limit: c.cfg.total * factor },
+  ]);
+  if (!taken.ok) {
+    if (taken.over === once) throw new Refusal(409, "already-sent", SAY.notDraft);
+    if (taken.over === mine) {
+      throw new Refusal(429, "limit", record.check_only === true ? SAY.limitChecks : SAY.limitAccount);
+    }
+    throw new Refusal(429, "limit", record.check_only === true ? SAY.limitChecksTotal : SAY.limitTotal);
+  }
+
+  // The record is written only after the workflow started, so a GitHub error leaves it a draft that can be sent
+  // again: the counts raised for it are lowered again.
   let run;
   try {
     run = await startWorkflow(c, id);
   } catch (error) {
+    await giveBack(c, taken.day, [once, mine, `${kind}:all`]);
     if (error instanceof Refusal) throw error;
     console.log("upload service: starting the workflow failed", error && error.name);
     throw new Refusal(502, "unavailable", SAY.unreachable);
@@ -813,12 +940,12 @@ function statusOf(c, record) {
 }
 
 async function readSubmission(c, id) {
-  const session = await requireSession(c);
+  const session = await requireMaker(c);
   return json(200, statusOf(c, await ownRecord(c, session, id)));
 }
 
 async function listSubmissions(c) {
-  const session = await requireSession(c);
+  const session = await requireMaker(c);
   const owner = await ownerHash(c, session.sub);
   const listed = await c.env.STORE.list({ prefix: `own/${owner}/`, limit: LIST_LIMIT });
   const ids = listed.keys.map((key) => key.name.slice(key.name.lastIndexOf("-") + 1)).filter((id) => SUBMISSION_ID_RE.test(id));
@@ -1252,6 +1379,7 @@ worker.__test = {
     memory.jwks = null;
     memory.appKey = null;
     memory.install = null;
+    memory.counters = null;
   },
   memory,
   makeSession,
