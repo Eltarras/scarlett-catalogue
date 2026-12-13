@@ -5,7 +5,7 @@ import subprocess
 
 from .common import (KIND_BY_FOLDER, OWNER_ONLY_PREFIXES, RESERVED_PREFIX, SUPPORTED_KINDS, InternalError,
                      sha256_file, valid_id, valid_version, version_key)
-from .repo import blocked_reason, load_catalogue, owner_ids
+from .repo import blocked_reason, load_catalogue, owner_key, owner_keys
 from .tree import TreeChecker
 
 
@@ -35,7 +35,12 @@ def base_entry(repo, base, kind, entry_id):
         raise InternalError(f"the base's {kind.folder}/{entry_id}/entry.json isn't JSON") from None
 
 
-def check_pr(repo, base, author_id, owner_id, checkers=None):
+def check_pr(repo, base, author_id, owner_id, checkers=None, intake=False):
+    """
+    intake: the pull request was opened by the intake (the issue form's or the upload's workflow), which checked its
+    real submitter; the rules that compare the pull request's author with the entry's owners, and the owner-only
+    prefixes, are left out. Everything else is checked as for any pull request.
+    """
     is_owner = author_id == owner_id
     tree = TreeChecker(repo, checkers)
     lines = tree.lines
@@ -84,7 +89,7 @@ def check_pr(repo, base, author_id, owner_id, checkers=None):
 
         if entry_id.startswith(RESERVED_PREFIX):
             tree.add(where, "IDs starting scarlett. belong to Scarlett's own themes.")
-        elif entry_id.startswith(OWNER_ONLY_PREFIXES) and not is_owner:
+        elif entry_id.startswith(OWNER_ONLY_PREFIXES) and not is_owner and not intake:
             tree.add(where, f"IDs starting {entry_id.split('.', 1)[0]}. are kept for the guides and samples.")
         reason = blocked_reason(catalogue, kind, entry_id=entry_id)
         if reason:
@@ -96,14 +101,17 @@ def check_pr(repo, base, author_id, owner_id, checkers=None):
             raise InternalError(f"the base's {where}/entry.json has no versions")
         if old is None:
             new_versions = versions
-            if not is_owner and [o.get("github") for o in entry["owners"]] != [author_id]:
+            if intake:
+                if len(entry["owners"]) != 1:
+                    tree.add(f"{where}/entry.json", "a new entry must have exactly one owner.")
+            elif not is_owner and [owner_key(o) for o in entry["owners"]] != [("github", author_id)]:
                 tree.add(f"{where}/entry.json", "a new entry's owners must be exactly the pull request's author.")
         else:
             if not is_owner:
                 if entry["owners"] != old.get("owners"):
                     tree.add(f"{where}/entry.json", "owners can't be changed by a pull request; ask the catalogue's "
                              "owner.")
-                if author_id not in owner_ids(old):
+                if not intake and ("github", author_id) not in owner_keys(old):
                     tree.add(where, "this entry belongs to another maker.")
             if versions[:len(old_versions)] != old_versions:
                 tree.add(f"{where}/entry.json", "the records of versions listed before can't change.")

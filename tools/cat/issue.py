@@ -13,18 +13,21 @@ _BOX_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s")
 FOREIGN_LINK = "Attach the file by dragging it into the box; links to other sites aren't accepted."
 
 
-def no_file(kind):
+def no_file(kind, road="issue"):
+    if road == "upload":
+        return f"Upload your {kind.name}'s file again; none arrived."
     return f"Attach your {kind.name} as a .zip in the {kind.file_label} box."
 
 
-def shot_count_problems(kind, count, check_only):
-    """The sentences for a wrong number of screenshots, shared by parse-issue and prepare."""
+def shot_count_problems(kind, count, check_only, road="issue"):
+    """The sentences for a wrong number of screenshots, shared by parse-issue, take-upload and prepare."""
+    verb = "Upload" if road == "upload" else "Attach"
     if count > kind.max_shots:
-        return [f"Attach at most {kind.max_shots} screenshots; this has {count}."]
+        return [f"{verb} at most {kind.max_shots} screenshots; this has {count}."]
     if count < kind.min_shots and not check_only:
-        return [f"Attach at least {kind.min_shots} screenshot of Scarlett with your {kind.name} on."
+        return [f"{verb} at least {kind.min_shots} screenshot of Scarlett with your {kind.name} on."
                 if kind.min_shots == 1 else
-                f"Attach at least {kind.min_shots} screenshots of Scarlett with your {kind.name} on."]
+                f"{verb} at least {kind.min_shots} screenshots of Scarlett with your {kind.name} on."]
     return []
 
 

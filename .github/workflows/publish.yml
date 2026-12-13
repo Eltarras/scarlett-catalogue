@@ -1,5 +1,7 @@
 # Builds the published catalogue from main (the index and every listed file) and commits it to the gh-pages branch,
 # which GitHub Pages serves. Every index ever published is a commit there.
+# Then, while the repository variable UPLOAD_SERVICE holds the website upload service's origin, tells that service
+# a new index is out, so it can mark uploads that are now listed. That job may fail without failing the publish.
 name: Publish
 
 on:
@@ -68,3 +70,42 @@ jobs:
           git -C "$pages" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit --quiet -m "Publish $SEQUENCE from ${COMMIT:0:12}"
           git -C "$pages" push --quiet origin gh-pages
+
+  tell-upload-service:
+    name: Tell the upload service
+    needs: publish
+    if: vars.UPLOAD_SERVICE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      id-token: write
+    steps:
+      - name: Post to /published
+        env:
+          SERVICE: ${{ vars.UPLOAD_SERVICE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$SERVICE" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "UPLOAD_SERVICE isn't an https:// origin."; exit 1; }
+          audience="$(jq -rn --arg v "$SERVICE" '$v|@uri')"
+          printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$RUNNER_TEMP/request.h"
+          token="$(curl -sS --fail --proto =https --max-redirs 0 --max-time 30 -H @"$RUNNER_TEMP/request.h" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r '.value // empty')"
+          rm -f "$RUNNER_TEMP/request.h"
+          [ -n "$token" ] || { echo "No OIDC token."; exit 1; }
+          echo "::add-mask::$token"
+          printf 'Authorization: Bearer %s\n' "$token" > "$RUNNER_TEMP/service.h"
+          unset token
+          # GitHub Pages serves a new index a minute or two after it is committed. Wait for it, so the service
+          # reads the index this run published; after five minutes it is told anyway.
+          index="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}/v1/index.json"
+          for _ in $(seq 1 30); do
+            live="$(curl -sS --proto =https --max-time 20 "$index?fresh=$RANDOM$RANDOM" | jq -r '.commit // empty' 2>/dev/null || true)"
+            [ "$live" = "$GITHUB_SHA" ] && break
+            sleep 10
+          done
+          # No body, sent with Content-Length: 0.
+          curl -sS --fail --proto =https --max-redirs 0 --max-time 60 -X POST -H @"$RUNNER_TEMP/service.h" \
+            --data-binary '' "$SERVICE/published"
+          rm -f "$RUNNER_TEMP/service.h"

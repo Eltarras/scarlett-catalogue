@@ -33,4 +33,12 @@ A theme's `id` belongs to the account that first sent it; only that account can 
 
 Each theme belongs to its maker and is shared under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The catalogue's own tools and workflows are under the MIT licence ([LICENSE](LICENSE)); that file doesn't cover the themes. What a maker agrees to is in [RULES.md](RULES.md).
 
+## Uploads from the website
+
+Makers send themes on Scarlett's website after signing in with a Discord account. The website's upload service holds the files and starts the **Upload** workflow here, which runs the same checks and opens the same kind of pull request as the catalogue's own test form. That road runs while the repository variable `UPLOAD_SERVICE` holds the upload service's address; the service's code is in `upload/`.
+
+The catalogue never stores a Discord account. In its place `entry.json` holds a keyed hash (`{"discord": "<64 hex digits>"}`) that only the upload service can make, and a new version must come from the same Discord account.
+
+A pull request opened by a workflow shows **Catalogue checks** as passed: that is the intake's own check, linked from it. The **Check** workflow waits for approval on such pull requests; approving it runs a second check and isn't needed.
+
 Scarlett is an independent project. Not affiliated with Microsoft, ASUS or Lenovo.

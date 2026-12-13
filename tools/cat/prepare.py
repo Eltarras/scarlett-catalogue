@@ -12,12 +12,12 @@ from dataclasses import dataclass, field
 
 from . import report
 from .checkers import Checkers
-from .common import (MAX_TAGS, MiB, OWNER_ONLY_PREFIXES, RESERVED_PREFIX, InternalError, LOGIN_RE, clean, is_int,
+from .common import (MAX_TAGS, MiB, OWNER_ONLY_PREFIXES, RESERVED_PREFIX, ROADS, InternalError, Submitter, clean,
                      is_url_like, load_tags, read_capped, read_json, sha256_bytes, valid_id, valid_version,
                      version_key, write_json)
 from .issue import no_file, shot_count_problems
 from .pictures import PictureRefused, convert
-from .repo import (all_entries, blocked_reason, load_catalogue, load_entry, manifest_name, owner_ids,
+from .repo import (all_entries, blocked_reason, load_catalogue, load_entry, manifest_name, owner_keys,
                    source_problem)
 from .zipread import ZipRefused, read_zip, write_files
 
@@ -38,6 +38,7 @@ class Inputs:
     problems: list = field(default_factory=list)  # carried over from the issue
     sample: bool = None             # None: keep the entry's (False for a new one)
     shot_count_checked: bool = False  # the issue already said what is wrong with the count
+    road: str = "issue"             # "issue" or "upload": how the report says what to do next
 
 
 @dataclass
@@ -54,13 +55,13 @@ def _empty_result(kind, check_only):
 
 
 class _Run:
-    def __init__(self, inputs, repo, submitter_id, submitter_login, owner_id, checkers):
+    def __init__(self, inputs, repo, submitter, owner_id, checkers):
         self.inp = inputs
         self.kind = inputs.kind
         self.repo = repo
-        self.submitter_id = submitter_id
-        self.submitter_login = submitter_login
+        self.submitter = submitter
         self.owner_id = owner_id
+        self.road = inputs.road if inputs.road in ROADS else "issue"
         self.checkers = checkers
         self.result = _empty_result(self.kind, inputs.check_only)
         self.problems = []
@@ -79,7 +80,10 @@ class _Run:
         self.result["ok"] = not self.problems
         if not self.result["ok"]:
             tree = {}
-        return Outcome(self.result, report.render(self.result, self.details), tree or {})
+        return Outcome(self.result, report.render(self.result, self.details, self.road), tree or {})
+
+    def again(self):
+        return "Upload it again." if self.road == "upload" else "Attach it again."
 
     # The checker's two roads.
 
@@ -151,7 +155,7 @@ class _Run:
             self.problem("IDs starting scarlett. belong to Scarlett's own themes. Choose an id of your own in "
                          "manifest.json, such as yourname.midnight.")
             entry_id = None
-        elif entry_id.startswith(OWNER_ONLY_PREFIXES) and self.submitter_id != self.owner_id:
+        elif entry_id.startswith(OWNER_ONLY_PREFIXES) and not self.submitter.is_repository_owner(self.owner_id):
             self.problem(f"IDs starting {entry_id.split('.', 1)[0]}. are kept for the guides' examples and "
                          f"Scarlett's samples. Choose an id of your own in manifest.json, such as yourname.midnight.")
             entry_id = None
@@ -184,9 +188,10 @@ class _Run:
             return None
         if not isinstance(entry, dict) or not isinstance(entry.get("versions"), list) or not entry["versions"]:
             raise InternalError(f"{kind.folder}/{entry_id}/entry.json has no versions")
-        if self.submitter_id not in owner_ids(entry):
+        owners = owner_keys(entry)
+        if self.submitter.key not in owners:
             self.problem(f"The id {entry_id} belongs to another maker's {kind.name}. Choose another id in "
-                         f"manifest.json; to send a new version of your own, use the GitHub account that sent it first.")
+                         f"manifest.json; to send a new version of your own, {self.same_account(owners)}.")
         if entry.get("status") == "withdrawn":
             self.notes.append(f"The entry {entry_id} was withdrawn; this would list it again only if its status is "
                               f"set back to listed.")
@@ -199,6 +204,15 @@ class _Run:
             self.problem(f"Version {version} isn't higher than the listed version {last}. Raise the version in "
                          f"manifest.json.")
         return entry
+
+    def same_account(self, owners):
+        """How to send a new version of an entry that is the maker's own, by the kind of account that owns it."""
+        kinds = {kind for kind, _ in owners}
+        if kinds == {"discord"}:
+            return "upload it on Scarlett's website with the Discord account that sent it first"
+        if self.road == "upload":
+            return "ask in the Scarlett Discord to have it moved to your Discord account"
+        return "use the GitHub account that sent it first"
 
     def check_tags_and_source(self, entry):
         allowed = load_tags()
@@ -228,7 +242,7 @@ class _Run:
         for kind, other_id, other in all_entries(self.repo):
             if other_id == entry_id and kind is self.kind:
                 continue
-            if other_id.split(".", 1)[0] == first and self.submitter_id not in owner_ids(other):
+            if other_id.split(".", 1)[0] == first and self.submitter.key not in owner_keys(other):
                 self.notes.append(f"Another maker's entry {other_id} already uses the first part of the id, {first}.")
             if name and kind is self.kind:
                 other_name = manifest_name(self.repo, kind, other_id)
@@ -242,13 +256,13 @@ class _Run:
     def check_shots(self):
         """[(shot bytes, thumb bytes or None)], adding problems."""
         if not self.inp.shot_count_checked:
-            for sentence in shot_count_problems(self.kind, len(self.inp.shots), self.inp.check_only):
+            for sentence in shot_count_problems(self.kind, len(self.inp.shots), self.inp.check_only, self.road):
                 self.problem(sentence)
         converted = []
         for number, (path, why) in enumerate(self.inp.shots[:self.kind.max_shots], start=1):
             if path is None:
                 self.problem(f"Screenshot {number} couldn't be downloaded ({clean(why, 80) or 'no reason given'}). "
-                             f"Attach it again.")
+                             f"{self.again()}")
                 continue
             try:
                 data = read_capped(path, UPLOAD_CAP)
@@ -262,9 +276,9 @@ class _Run:
     def run(self):
         kind = self.kind
         if self.inp.package is None:
-            self.problem(no_file(kind) if not self.inp.package_why else
+            self.problem(no_file(kind, self.road) if not self.inp.package_why else
                          f"The {kind.name} file couldn't be downloaded ({clean(self.inp.package_why, 80)}). "
-                         f"Attach it again.")
+                         f"{self.again()}")
             return self.finish()
         data = read_capped(self.inp.package, UPLOAD_CAP)
         if data is None:
@@ -276,8 +290,8 @@ class _Run:
         except Exception:
             is_zip = False
         if not is_zip:
-            self.problem(f"The file isn't a ZIP archive, or it is damaged. Zip your {kind.name}'s folder and attach "
-                         f"the .zip.")
+            self.problem(f"The file isn't a ZIP archive, or it is damaged. Zip your {kind.name}'s folder and "
+                         f"{'upload' if self.road == 'upload' else 'attach'} the .zip.")
             return self.finish()
 
         with tempfile.TemporaryDirectory(prefix="catalogue-") as tmp:
@@ -326,12 +340,9 @@ class _Run:
     def tree(self, entry_id, version, entry, final, final_sha, files, shots, tags, source):
         kind = self.kind
         if entry is None:
-            if not is_int(self.submitter_id):
-                raise InternalError("no submitter id")
-            owner = {"github": self.submitter_id}
-            if self.submitter_login and LOGIN_RE.match(self.submitter_login):
-                owner["login"] = self.submitter_login
-            entry = {"kind": kind.name, "id": entry_id, "owners": [owner], "tags": [], "licence": kind.licence,
+            if not self.submitter.valid():
+                raise InternalError("no valid submitter")
+            entry = {"kind": kind.name, "id": entry_id, "owners": [self.submitter.record()], "tags": [], "licence": kind.licence,
                      "source": None, "status": "listed", "sample": False, "versions": []}
         else:
             entry = copy.deepcopy(entry)
@@ -366,9 +377,14 @@ def _json_bytes(value):
     return (json.dumps(value, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
 
 
-def run(inputs, repo, submitter_id, submitter_login, owner_id, checkers=None):
-    return _Run(inputs, repo, submitter_id, submitter_login, owner_id,
-                checkers or Checkers(inputs.kind)).run()
+def run(inputs, repo, submitter, submitter_login, owner_id, checkers=None):
+    """
+    submitter: a Submitter, or a GitHub account ID with its login in submitter_login (the issue form's road and add).
+    owner_id: the repository owner's GitHub ID.
+    """
+    if not isinstance(submitter, Submitter):
+        submitter = Submitter.github(submitter, submitter_login)
+    return _Run(inputs, repo, submitter, owner_id, checkers or Checkers(inputs.kind)).run()
 
 
 def write_out(outcome, out):

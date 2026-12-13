@@ -1,0 +1,357 @@
+# A theme uploaded on Scarlett's website. The upload service (a Cloudflare Worker) holds the files and starts this
+# workflow with the submission's ID; from there it is the same checks, the same report and the same kind of pull
+# request as the "Test a submission" form. Two jobs:
+#   check  proves to the upload service that it is this workflow (an OIDC token), downloads the submission with size
+#          caps, and runs Scarlett's checker on it. It can only read the repository, never saves a cache, and the
+#          steps that touch the submission get no way to ask for an OIDC token. An upload that isn't going to be
+#          listed (only checked, or with problems) is answered from this job's last step and goes no further.
+#   open   only for an upload that passed and is to be listed. It can write, and runs nothing from the submission: it
+#          copies the checked files onto a branch, opens the pull request and sends the result back.
+# What isn't going to be listed leaves no trace in the run: no artifact, no job output, nothing in the log. A run's
+# log is public, and it shows every value a step is given in `env:`, so no report ever travels that way. An upload
+# that passed and is to be listed goes to the second job as one artifact (its files, the result and the report),
+# which is deleted when the run ends (a run cancelled in between leaves it for its one day). Its report shows up in
+# public only as the text of its pull request; if no pull request is opened after all (the ID turns out to be
+# another account's), the report isn't in the log either.
+# Runs only while the repository variable UPLOAD_SERVICE holds the upload service's origin (https://…, no path).
+# The catalogue holds no secret for it: the service trusts GitHub's OIDC token for this workflow on main.
+name: Upload
+
+run-name: Check a website upload
+
+on:
+  workflow_dispatch:
+    inputs:
+      submission:
+        description: The submission's ID on the upload service (32 lower-case hex digits).
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: upload-${{ inputs.submission }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Fetch and check the upload
+    if: vars.UPLOAD_SERVICE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      waiting: ${{ steps.fetch.outputs.waiting }}
+      # Whether it passed and is to be listed. Nothing else about an upload is ever a job output.
+      submit: ${{ steps.said.outputs.submit }}
+    steps:
+      - name: Check the submission ID and the service
+        env:
+          SUBMISSION: ${{ inputs.submission }}
+          SERVICE: ${{ vars.UPLOAD_SERVICE }}
+        run: |
+          [[ "$SUBMISSION" =~ ^[0-9a-f]{32}$ ]] || { echo "The submission ID isn't 32 lower-case hex digits."; exit 1; }
+          [[ "$SERVICE" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "UPLOAD_SERVICE isn't an https:// origin."; exit 1; }
+
+      # The tools and the checker are set up before anything from the submission is on the machine.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup
+
+      - name: Download it
+        id: fetch
+        env:
+          SUBMISSION: ${{ inputs.submission }}
+          SERVICE: ${{ vars.UPLOAD_SERVICE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          # A token that proves this run to the upload service, and to nobody else.
+          audience="$(jq -rn --arg v "$SERVICE" '$v|@uri')"
+          printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$RUNNER_TEMP/request.h"
+          token="$(curl -sS --fail --proto =https --max-redirs 0 --max-time 30 -H @"$RUNNER_TEMP/request.h" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r '.value // empty')"
+          rm -f "$RUNNER_TEMP/request.h"
+          [ -n "$token" ] || { echo "No OIDC token."; exit 1; }
+          echo "::add-mask::$token"
+          printf 'Authorization: Bearer %s\n' "$token" > "$RUNNER_TEMP/service.h"
+          unset token
+
+          dir="$RUNNER_TEMP/upload"
+          mkdir -p "$dir"
+          base="$SERVICE/intake/$SUBMISSION"
+          # Every download: https only, redirects not followed, a size cap, a time limit; gives the HTTP status.
+          # Nothing downloaded is ever run.
+          get() {
+            curl -sS --proto =https --max-redirs 0 --max-time "$3" --max-filesize "$2" \
+              -H @"$RUNNER_TEMP/service.h" -o "$dir/$4" -w '%{http_code}' "$base$1"
+          }
+          # The service's storage can take up to a minute to show a new submission: a 404 or a 5xx is asked again
+          # every 10 seconds for up to 90 seconds. Leaves the last status in $code.
+          patient() {
+            local waited=0
+            while :; do
+              code="$(get "$@")"
+              case "$code" in 404|5??) ;; *) return 0 ;; esac
+              [ "$waited" -lt 90 ] || return 0
+              sleep 10
+              waited=$((waited + 10))
+            done
+          }
+          need() {
+            patient "$@"
+            [ "$code" = "200" ] || { echo "The upload service answered $code for $4."; exit 1; }
+            [ "$(stat -c %s "$dir/$4")" -le "$2" ] || { echo "$4 is larger than $2 bytes."; exit 1; }
+          }
+
+          patient "" 65536 30 intake.json
+          if [ "$code" = "404" ]; then
+            # Not waiting for a check: already answered by an earlier run, or expired. Nothing to do or to report.
+            rm -f "$RUNNER_TEMP/service.h" "$dir/intake.json"
+            echo "The upload service has no submission waiting under this ID."
+            echo "waiting=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ "$code" = "200" ] || { echo "The upload service answered $code."; exit 1; }
+          [ "$(stat -c %s "$dir/intake.json")" -le 65536 ] || { echo "intake.json is too large."; exit 1; }
+
+          # jq reads the description as data; take-upload in the next step checks every value again.
+          count="$(jq -r 'if (.shots | type) == "array" then (.shots | length) else 0 end' "$dir/intake.json")"
+          [[ "$count" =~ ^[0-9]+$ ]] || { echo "intake.json can't be read."; exit 1; }
+          [ "$count" -le 5 ] || count=5
+          need /theme 1048576 120 theme
+          for n in $(seq 1 "$count"); do
+            need "/shots/$n" 2097152 60 "shot-$n"
+          done
+          rm -f "$RUNNER_TEMP/service.h"
+          echo "waiting=true" >> "$GITHUB_OUTPUT"
+
+      # From here on the submission is touched. These steps can't ask for an OIDC token: the two values a step
+      # needs for that are emptied for them.
+      - name: Read the upload
+        id: take
+        if: steps.fetch.outputs.waiting == 'true'
+        env:
+          SUBMISSION: ${{ inputs.submission }}
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+        run: |
+          # What it reads goes into files, not into step outputs: the next step's `env:` would print them.
+          python tools/catalogue.py take-upload --dir "$RUNNER_TEMP/upload" --id "$SUBMISSION" \
+            --out "$RUNNER_TEMP/work/in" --submission "$RUNNER_TEMP/work/submission.json" \
+            --github-output "$RUNNER_TEMP/work/take.txt"
+
+      - name: Check
+        if: steps.fetch.outputs.waiting == 'true'
+        env:
+          OWNER: ${{ github.repository_owner_id }}
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/work"
+          mkdir -p "$RUNNER_TEMP/out"
+          # The owner hash, as take-upload checked it. Read here so that it is never a value in `env:`.
+          DISCORD="$(jq -r '.owner.discord // empty' "$work/submission.json")"
+          [[ "$DISCORD" =~ ^[0-9a-f]{64}$ ]] || { echo "The submission names no owner."; exit 1; }
+          python tools/catalogue.py prepare --kind theme --submission "$work/submission.json" --incoming "$work/in" \
+            --repo . --out "$RUNNER_TEMP/out" --submitter-discord "$DISCORD" --owner-id "$OWNER" --road upload > /dev/null
+
+      # Builds the answer in files. Nothing but "submit=true" or "submit=false" leaves this step, and nothing from the
+      # upload is printed. An upload that passed and is to be listed goes on to the next job as the artifact below.
+      - name: What the checks said
+        id: said
+        if: steps.fetch.outputs.waiting == 'true'
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+        run: |
+          set -euo pipefail
+          umask 077
+          out="$RUNNER_TEMP/out"
+          for name in result.json report.md; do
+            [ -f "$out/$name" ] && [ ! -L "$out/$name" ] || { echo "The checks left no $name."; exit 1; }
+          done
+          python tools/upload_answer.py --result "$out/result.json" --report "$out/report.md" \
+            --said "$RUNNER_TEMP/said" --answer "$RUNNER_TEMP/answer.json" > "$RUNNER_TEMP/said.txt"
+          if grep -qx 'submit=true' "$RUNNER_TEMP/said.txt"; then
+            echo "submit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "submit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Only a submission that passed and is to be listed: the files the pull request shows a moment later, with the
+      # checks' result and report beside them. If the run is cancelled before the next job deletes it, it is gone
+      # after its one day.
+      - if: steps.said.outputs.submit == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: submission
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 1
+
+      # An upload that isn't going to be listed is answered here, from the file the step above wrote, so its report
+      # never leaves this job. This is the one step after the download that asks for an OIDC token. It is given
+      # nothing from the upload in `env:` and prints nothing from it.
+      - name: Answer an upload that isn't to be listed
+        if: steps.said.outputs.submit == 'false'
+        env:
+          SUBMISSION: ${{ inputs.submission }}
+          SERVICE: ${{ vars.UPLOAD_SERVICE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          answer="$RUNNER_TEMP/answer.json"
+          [ -f "$answer" ] && [ ! -L "$answer" ] || { echo "There is no answer to send."; exit 1; }
+          audience="$(jq -rn --arg v "$SERVICE" '$v|@uri')"
+          printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$RUNNER_TEMP/request.h"
+          token="$(curl -sS --fail --proto =https --max-redirs 0 --max-time 30 -H @"$RUNNER_TEMP/request.h" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r '.value // empty')"
+          rm -f "$RUNNER_TEMP/request.h"
+          [ -n "$token" ] || { echo "No OIDC token."; exit 1; }
+          echo "::add-mask::$token"
+          printf 'Authorization: Bearer %s\n' "$token" > "$RUNNER_TEMP/service.h"
+          unset token
+          code="$(curl -sS --proto =https --max-redirs 0 --max-time 60 -X POST -H @"$RUNNER_TEMP/service.h" \
+            -H 'Content-Type: application/json' --data-binary @"$answer" -o /dev/null -w '%{http_code}' \
+            "$SERVICE/intake/$SUBMISSION/result")"
+          rm -f "$RUNNER_TEMP/service.h" "$answer"
+          [ "$code" = "204" ] || { echo "The upload service answered $code."; exit 1; }
+          echo "Answered."
+
+  open:
+    name: Open the pull request and answer
+    needs: check
+    # Not after a cancelled run: a run that was stopped has nothing true to say.
+    if: ${{ !cancelled() && vars.UPLOAD_SERVICE != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+      id-token: write
+      actions: write   # to delete the run's artifact
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: What there is to answer
+        id: what
+        env:
+          SUBMISSION: ${{ inputs.submission }}
+          SERVICE: ${{ vars.UPLOAD_SERVICE }}
+          CHECK: ${{ needs.check.result }}
+          WAITING: ${{ needs.check.outputs.waiting }}
+          SUBMIT: ${{ needs.check.outputs.submit }}
+        run: |
+          [[ "$SUBMISSION" =~ ^[0-9a-f]{32}$ ]] || { echo "The submission ID isn't 32 lower-case hex digits."; exit 1; }
+          [[ "$SERVICE" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "UPLOAD_SERVICE isn't an https:// origin."; exit 1; }
+          if [ "$CHECK" = "success" ] && [ "$WAITING" != "true" ]; then
+            mode=none      # the service wasn't waiting for this one: say nothing
+          elif [ "$CHECK" = "success" ] && [ "$SUBMIT" = "true" ]; then
+            mode=checked   # passed and to be listed: open its pull request
+          elif [ "$CHECK" = "success" ]; then
+            mode=none      # the check job answered it itself
+          else
+            mode=failed    # the fetch or the checks didn't finish
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - if: steps.what.outputs.mode == 'checked'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - if: steps.what.outputs.mode == 'checked'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      # Everything below reads what the check job left as data: the artifact, and nothing else. Only what apply has
+      # checked again reaches a command line. The answer for the upload service is written to
+      # $RUNNER_TEMP/answer.json once it is final; without one the last step answers "failed".
+      - if: steps.what.outputs.mode == 'checked'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: submission
+          path: ${{ runner.temp }}/out
+
+      # The result and the report are read from the artifact's files and never pass through `env:`, so this job's log
+      # holds nothing of the report even when no pull request is opened in the end.
+      - name: What the checks said
+        id: result
+        if: steps.what.outputs.mode == 'checked'
+        run: |
+          set -euo pipefail
+          umask 077
+          out="$RUNNER_TEMP/out"
+          for name in result.json report.md; do
+            [ -f "$out/$name" ] && [ ! -L "$out/$name" ] || { echo "The artifact holds no $name."; exit 1; }
+          done
+          python tools/upload_answer.py --result "$out/result.json" --report "$out/report.md" \
+            --said "$RUNNER_TEMP/said" --answer "$RUNNER_TEMP/answer.json" >> "$GITHUB_OUTPUT"
+
+      - name: Put the checked files on a branch
+        id: apply
+        if: steps.result.outputs.submit == 'true'
+        run: python tools/catalogue.py apply --artifact "$RUNNER_TEMP/out" --repo . --github-output "$GITHUB_OUTPUT"
+
+      # The script pushes with a lease, never a blind force: see the comment there on why there is no concurrency
+      # group. It writes answer.json, or exits with an error and leaves none.
+      - name: Open the pull request
+        if: steps.result.outputs.submit == 'true'
+        env:
+          BRANCH: ${{ steps.apply.outputs.branch }}
+          KIND: ${{ steps.apply.outputs.kind }}
+          ID: ${{ steps.apply.outputs.id }}
+          VERSION: ${{ steps.apply.outputs.version }}
+          BASE_COMMIT: ${{ github.sha }}
+          FOOTER: Sent through the website.
+          TAKEN: "Another submission with this ID and version is already waiting for review, from another account. Choose an ID of your own, or ask in the Scarlett Discord if this ID is yours."
+        run: ./tools/open-pull.sh
+
+      - name: Answer the upload service
+        if: ${{ !cancelled() && steps.what.outcome == 'success' && steps.what.outputs.mode != 'none' }}
+        env:
+          SUBMISSION: ${{ inputs.submission }}
+          SERVICE: ${{ vars.UPLOAD_SERVICE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          answer="$RUNNER_TEMP/answer.json"
+          if [ ! -f "$answer" ]; then
+            jq -n --arg report "The checks couldn't run. That is a fault on the catalogue's side, not in your theme." \
+              '{ok: false, check_only: false, entry: null, version: null, report: $report, pull: null, failed: true}' \
+              > "$answer"
+          fi
+          audience="$(jq -rn --arg v "$SERVICE" '$v|@uri')"
+          printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$RUNNER_TEMP/request.h"
+          token="$(curl -sS --fail --proto =https --max-redirs 0 --max-time 30 -H @"$RUNNER_TEMP/request.h" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r '.value // empty')"
+          rm -f "$RUNNER_TEMP/request.h"
+          [ -n "$token" ] || { echo "No OIDC token."; exit 1; }
+          echo "::add-mask::$token"
+          printf 'Authorization: Bearer %s\n' "$token" > "$RUNNER_TEMP/service.h"
+          unset token
+          curl -sS --fail --proto =https --max-redirs 0 --max-time 60 -X POST -H @"$RUNNER_TEMP/service.h" \
+            -H 'Content-Type: application/json' --data-binary @"$answer" "$SERVICE/intake/$SUBMISSION/result"
+          rm -f "$RUNNER_TEMP/service.h"
+          jq -r '"Answered: ok=\(.ok) failed=\(.failed) pull=\(.pull)"' "$answer"
+
+      # The artifact held only files that the pull request now shows. It is deleted whatever happened above. Only
+      # artifact IDs pass through the pipe, nothing from it is printed, and the step never fails the job.
+      - name: Delete the run's artifact
+        if: always()
+        run: |
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' 2>/dev/null \
+            | while read -r id; do
+                if [[ "$id" =~ ^[0-9]+$ ]]; then
+                  gh api --silent -X DELETE "repos/$GH_REPO/actions/artifacts/$id" > /dev/null 2>&1 \
+                    || echo "::warning::An artifact of this run couldn't be deleted."
+                fi
+              done || true
