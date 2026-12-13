@@ -57,7 +57,7 @@ jobs:
             git worktree add --quiet --detach "$pages"
             git -C "$pages" checkout --quiet --orphan gh-pages
           fi
-          git -C "$pages" rm -r --quiet --ignore-unmatch .
+          git -C "$pages" rm -rf --quiet --ignore-unmatch .
           git -C "$pages" clean -fdxq
           cp -R "$RUNNER_TEMP/site/." "$pages/"
           git -C "$pages" add --all
