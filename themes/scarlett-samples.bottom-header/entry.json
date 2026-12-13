@@ -1,0 +1,31 @@
+{
+  "kind": "theme",
+  "id": "scarlett-samples.bottom-header",
+  "owners": [
+    {
+      "github": 225860002,
+      "login": "Eltarras"
+    }
+  ],
+  "tags": [
+    "layout",
+    "dark"
+  ],
+  "licence": "CC-BY-4.0",
+  "source": "https://github.com/Eltarras/scarlett/tree/main/docs/make/examples/themes/example.bottom-header",
+  "status": "listed",
+  "sample": true,
+  "versions": [
+    {
+      "version": "1.0.0",
+      "file": "1.0.0/scarlett-samples.bottom-header-1.0.0.scarlett-theme",
+      "sha256": "070a0e6d30ff872588e838b52b9059ded776101539cd10124e90d60664c8b8c8",
+      "size": 1359,
+      "requires": {
+        "scarlett": "0.2.6",
+        "api": 1
+      },
+      "repacked": false
+    }
+  ]
+}

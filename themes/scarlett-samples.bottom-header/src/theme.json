@@ -1,0 +1,11 @@
+{
+  "apiVersion": 1,
+  "base": "scarlett.default",
+  "measures": {
+    "shell.contentTop": 56,
+    "shell.contentBottom": 88
+  },
+  "layouts": {
+    "shell": "layouts/shell.json"
+  }
+}
