@@ -57,7 +57,8 @@ class TakeUploadTest(TempCase):
         code, stdout, stderr = run_cli("take-upload", "--dir", folder, "--id", SUBMISSION, "--out", self.path("in"),
                                        "--submission", self.path("submission.json"), "--github-output", github_output)
         self.assertEqual(code, 0, stderr)
-        self.assertEqual(stdout.split(), [f"owner={HASH}", "check_only=false"])
+        # With an output file the owner hash is written there only: a workflow's log is public.
+        self.assertEqual(stdout.strip(), "")
         with open(github_output) as file:
             self.assertEqual(file.read().split(), [f"owner={HASH}", "check_only=false"])
         self.assertEqual(sorted(os.listdir(self.path("in"))), ["fetch.json", "package.zip", "shot-1", "shot-2"])

@@ -89,8 +89,10 @@ def cmd_take_upload(args):
         print(f"take-upload: refused: {error}", file=sys.stderr)
         return 1
     lines = [f"owner={values['owner']}", f"check_only={'true' if values['check_only'] else 'false'}"]
-    for line in lines:
-        print(line)
+    # The owner hash goes to the next step only. A workflow's log is public, so it isn't printed there.
+    if not args.github_output:
+        for line in lines:
+            print(line)
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8", newline="\n") as file:
             file.write("\n".join(lines) + "\n")
