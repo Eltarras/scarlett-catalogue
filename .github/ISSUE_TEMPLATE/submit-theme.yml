@@ -1,12 +1,12 @@
-name: Submit a theme
-description: Send a theme to the Scarlett catalogue, send a new version of yours, or just have one checked.
+name: Test a submission
+description: The catalogue's own test road. Makers send themes on Scarlett's website.
 title: "Theme: "
 labels: ["submission"]
 body:
   - type: markdown
     attributes:
       value: |
-        **The catalogue isn't taking themes yet.** Until it opens and its rules are published, a submission gets a short answer saying so and isn't checked.
+        **Makers: send your theme on Scarlett's website,** https://eltarras.github.io/scarlett/themes/upload.html. This form is the catalogue's own test road, and only the owner's issues are checked.
 
         Scarlett's own checker reads your theme a minute or two after you press **Create**, and answers here with what it found. If it passes, a person looks at it before it is listed.
 
