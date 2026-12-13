@@ -12,7 +12,7 @@
 // counts are in D1 (binding DB), which, unlike KV, answers every request with what the last one wrote.
 //
 // One file, no imports, web-standard APIs only, so it can be pasted into Cloudflare's editor as it is and tested with
-// `node --test`. The named export `__test` exists for the tests only.
+// `node --test`. `__test`, on the default export, exists for the tests only.
 
 // ---------------------------------------------------------------------------------------------------------------
 // Constants
@@ -62,6 +62,7 @@ const STATE_SECONDS = 10 * 60;
 const RECORD_SECONDS = 30 * 24 * 60 * 60;
 const BYTES_SECONDS = 24 * 60 * 60;
 const CHECKING_TIMEOUT_SECONDS = 30 * 60;
+const SENDING_STALE_SECONDS = 2 * 60;
 const CLOCK_SKEW_SECONDS = 60;
 const JWKS_SECONDS = 60 * 60;
 const JWKS_REFETCH_SECONDS = 60;
@@ -103,6 +104,7 @@ const SAY = {
   confirm: "Tick the three confirmations before sending.",
   length: "The upload had no length. Reload the page and try again.",
   sizeMismatch: "The file isn't the size the page announced. Reload the page and try again.",
+  pieceFailed: "The file couldn't be stored whole. Send it again in a moment.",
   piecePresent: "That file was already uploaded for this submission.",
   noSuchShot: "This submission doesn't have a screenshot with that number.",
   notDraft: "This submission was already sent.",
@@ -606,8 +608,7 @@ async function me(c) {
 //
 // Names, per UTC day: "new:<owner>", "new:all" (uploads started); "bytes:<owner>", "bytes:all" (what their files
 // may add up to); "sent:<owner>", "sent:all" (themes sent for review, the limits in DAILY_PER_ACCOUNT and
-// DAILY_TOTAL); "check:<owner>", "check:all" (full checks that submit nothing); "once:<submission>" (a submission is
-// sent once).
+// DAILY_TOTAL); "check:<owner>", "check:all" (full checks that submit nothing).
 
 // One account may start three times as many uploads as it may send themes (room for its full checks), and may have
 // twice as many full checks. Uploads started by everyone are capped by DAILY_DRAFTS, which with the byte limits is
@@ -640,8 +641,10 @@ async function ready(c) {
       db.prepare("CREATE TABLE IF NOT EXISTS counters (day TEXT NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, name))"),
       db.prepare("CREATE TABLE IF NOT EXISTS submissions (id TEXT PRIMARY KEY, owner TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL, wait TEXT, body TEXT NOT NULL)"),
       db.prepare("CREATE INDEX IF NOT EXISTS submissions_owner ON submissions (owner, created)"),
+      db.prepare("CREATE TABLE IF NOT EXISTS pieces (id TEXT NOT NULL, piece TEXT NOT NULL, taken INTEGER NOT NULL, made INTEGER NOT NULL, PRIMARY KEY (id, piece))"),
       db.prepare("DELETE FROM counters WHERE day < ?").bind(keep),
       db.prepare("DELETE FROM submissions WHERE created < ?").bind(seconds(c) - RECORD_SECONDS),
+      db.prepare("DELETE FROM pieces WHERE made < ?").bind(seconds(c) - 2 * BYTES_SECONDS),
     ]);
     memory.ready = day;
   }
@@ -833,19 +836,31 @@ function waitOf(record) {
   return record.state === "review" && record.entry && record.version ? `${record.entry}@${record.version}` : null;
 }
 
+// The text each record was read or written as. A record is changed only if the stored text is still this one.
+const storedAs = new WeakMap();
+
 async function putRecord(c, record) {
   const { db } = await ready(c);
+  const body = JSON.stringify(record);
   await db.prepare("INSERT INTO submissions (id, owner, created, state, wait, body) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(record.id, record.owner, record.created, record.state, waitOf(record), JSON.stringify(record)).run();
+    .bind(record.id, record.owner, record.created, record.state, waitOf(record), body).run();
+  storedAs.set(record, body);
 }
 
-// Writes the record's new state only if the stored one is still `from`. True when it was written: of two requests
-// that both try the same step, one gets true.
+// Writes the record only if the stored one is still in state `from` and still reads as it did when this request
+// read it. True when it was written: of two requests that both try the same step, one gets true.
 async function moveRecord(c, record, from) {
   const { db } = await ready(c);
-  const done = await db.prepare("UPDATE submissions SET state = ?, wait = ?, body = ? WHERE id = ? AND state = ? RETURNING id")
-    .bind(record.state, waitOf(record), JSON.stringify(record), record.id, from).all();
-  return Array.isArray(done.results) && done.results.length === 1;
+  const body = JSON.stringify(record);
+  const was = storedAs.get(record);
+  const done = was === undefined
+    ? await db.prepare("UPDATE submissions SET state = ?, wait = ?, body = ? WHERE id = ? AND state = ? RETURNING id")
+      .bind(record.state, waitOf(record), body, record.id, from).all()
+    : await db.prepare("UPDATE submissions SET state = ?, wait = ?, body = ? WHERE id = ? AND state = ? AND body = ? RETURNING id")
+      .bind(record.state, waitOf(record), body, record.id, from, was).all();
+  const moved = Array.isArray(done.results) && done.results.length === 1;
+  if (moved) storedAs.set(record, body);
+  return moved;
 }
 
 function parseRecord(c, text) {
@@ -853,6 +868,7 @@ function parseRecord(c, text) {
     const record = JSON.parse(text);
     // Kept for 30 days; the daily clearing may come a little later than that.
     if (!record || !Number.isSafeInteger(record.created) || record.created + RECORD_SECONDS < seconds(c)) return null;
+    storedAs.set(record, text);
     return record;
   } catch {
     return null;
@@ -903,8 +919,8 @@ async function putPiece(c, id, piece, number) {
     if (sent !== type) throw new Refusal(415, "wrong-type", SAY.shotType);
   }
 
-  // The size is checked from the header alone; the body is never read here. The runtime holds the body to its
-  // Content-Length, so a request can't carry more than it announced.
+  // The size is announced in the header, and the body is held to exactly that many bytes on its way into storage:
+  // a body that is longer or shorter fails the write. The bytes themselves are never read here.
   const length = c.request.headers.get("Content-Length");
   if (length === null || !/^[0-9]{1,10}$/.test(length) || !c.request.body) throw new Refusal(400, "invalid", SAY.length);
   const size = Number(length);
@@ -913,15 +929,57 @@ async function putPiece(c, id, piece, number) {
   }
   if (size !== declared) throw new Refusal(400, "invalid", SAY.sizeMismatch);
 
-  // Each piece is written once: this keeps the writes per submission bounded.
-  const key = pieceKey(id, piece, number);
-  const existing = await c.env.STORE.getWithMetadata(key, { type: "stream" });
-  if (existing && existing.value !== null) {
-    await cancelStream(existing.value);
-    throw new Refusal(409, "already-sent", SAY.piecePresent);
+  // Each piece is written once, which keeps the writes per submission bounded. The piece is claimed in D1 first, so
+  // of two requests with the same piece at the same moment one writes; the claim is let go if the write fails.
+  const name = piece === "theme" ? "theme" : `shot/${number}`;
+  if (!(await claimPiece(c, id, name))) throw new Refusal(409, "already-sent", SAY.piecePresent);
+  const exact = exactLength(size);
+  const piped = c.request.body.pipeTo(exact.writable).catch(() => {});
+  try {
+    await c.env.STORE.put(pieceKey(id, piece, number), exact.readable, { expirationTtl: BYTES_SECONDS, metadata: { type, size } });
+    await piped;
+  } catch (error) {
+    await releasePiece(c, id, name);
+    console.log("upload service: a file wasn't stored", error && error.name);
+    throw new Refusal(502, "storage", SAY.pieceFailed);
   }
-  await c.env.STORE.put(key, c.request.body, { expirationTtl: BYTES_SECONDS, metadata: { type, size } });
   return empty(204);
+}
+
+// A stream that passes on exactly `size` bytes and fails when its source has more or fewer. Cloudflare's own
+// FixedLengthStream where there is one (it also tells KV the length ahead); the same promise kept by counting
+// elsewhere.
+function exactLength(size) {
+  if (typeof globalThis.FixedLengthStream === "function") return new globalThis.FixedLengthStream(size);
+  let seen = 0;
+  return new TransformStream({
+    transform(chunk, controller) {
+      seen += chunk.byteLength;
+      if (seen > size) throw new TypeError("more bytes than announced");
+      controller.enqueue(chunk);
+    },
+    flush() {
+      if (seen !== size) throw new TypeError("fewer bytes than announced");
+    },
+  });
+}
+
+async function claimPiece(c, id, name) {
+  const { db } = await ready(c);
+  const results = await db.batch([
+    db.prepare("INSERT OR IGNORE INTO pieces (id, piece, taken, made) VALUES (?, ?, 0, ?)").bind(id, name, seconds(c)),
+    db.prepare("UPDATE pieces SET taken = 1 WHERE id = ? AND piece = ? AND taken = 0 RETURNING piece").bind(id, name),
+  ]);
+  const rows = results[1] && Array.isArray(results[1].results) ? results[1].results : [];
+  return rows.length === 1;
+}
+
+async function releasePiece(c, id, name) {
+  try {
+    await database(c).prepare("UPDATE pieces SET taken = 0 WHERE id = ? AND piece = ?").bind(id, name).run();
+  } catch {
+    console.log("upload service: a file's claim couldn't be let go");
+  }
 }
 
 async function cancelStream(value) {
@@ -951,47 +1009,69 @@ async function send(c, id) {
     if (!present) throw new Refusal(409, "missing", SAY.missing);
   }
 
+  // The submission is taken first: its record goes from "draft" to "sending" only if it is still as this request
+  // read it, so however many requests ask, on whichever day, one goes on. Everything below hands it back if it
+  // doesn't end in "checking". One that is cut off in between stays "sending" and is never started a second time:
+  // it reads as failed, and the theme is uploaded again.
+  let now = seconds(c);
+  Object.assign(record, { state: "sending", updated: now });
+  if (!(await moveRecord(c, record, "draft"))) throw new Refusal(409, "already-sent", SAY.notDraft);
+  const handBack = async () => {
+    Object.assign(record, { state: "draft", updated: seconds(c) });
+    try {
+      await moveRecord(c, record, "sending");
+    } catch {
+      console.log("upload service: a submission couldn't be handed back");
+    }
+  };
+
   // The limits are counted here, where a theme with all its files is really sent. A full check that submits nothing
-  // has its own, wider limits and doesn't count against the themes the catalogue takes in a day. "once" lets one
-  // submission start the checks once, however many requests ask at the same moment.
-  const once = `once:${id}`;
+  // has its own, wider limits and doesn't count against the themes the catalogue takes in a day.
   const kind = record.check_only === true ? "check" : "sent";
   const factor = record.check_only === true ? CHECKS_FACTOR : 1;
   const mine = `${kind}:${record.owner}`;
-  const taken = await consume(c, [
-    { name: once, limit: 1 },
-    { name: mine, limit: c.cfg.perAccount * factor },
-    { name: `${kind}:all`, limit: c.cfg.total * factor },
-  ]);
+  let taken;
+  try {
+    taken = await consume(c, [
+      { name: mine, limit: c.cfg.perAccount * factor },
+      { name: `${kind}:all`, limit: c.cfg.total * factor },
+    ]);
+  } catch (error) {
+    await handBack();
+    throw error;
+  }
   if (!taken.ok) {
-    if (taken.over === once) throw new Refusal(409, "already-sent", SAY.notDraft);
+    await handBack();
     if (taken.over === mine) {
       throw new Refusal(429, "limit", record.check_only === true ? SAY.limitChecks : SAY.limitAccount);
     }
     throw new Refusal(429, "limit", record.check_only === true ? SAY.limitChecksTotal : SAY.limitTotal);
   }
 
-  // The record is written only after the workflow started, so a GitHub error leaves it a draft that can be sent
-  // again: the counts raised for it are lowered again.
-  let run;
+  // A GitHub error leaves it a draft that can be sent again: the counts raised for it are lowered again.
+  let started;
   try {
-    run = await startWorkflow(c, id);
+    started = await startWorkflow(c, id);
   } catch (error) {
     await giveBack(c, taken.day, taken.raised);
+    await handBack();
     if (error instanceof Refusal) throw error;
     console.log("upload service: starting the workflow failed", error && error.name);
     throw new Refusal(502, "unavailable", SAY.unreachable);
   }
-  const now = seconds(c);
-  Object.assign(record, { state: "checking", sent: now, updated: now, run });
-  await moveRecord(c, record, "draft");
+  now = seconds(c);
+  Object.assign(record, { state: "checking", sent: now, updated: now, run: started.url, run_id: started.id });
+  await moveRecord(c, record, "sending");
   return json(202, { id, state: "checking" });
 }
 
 // --- Reading
 
 function statusOf(c, record) {
+  // A send in progress reads as checking: the checks start a moment later. One still "sending" after two minutes
+  // was cut off, and reads as failed.
   let state = record.state;
+  if (state === "sending") state = seconds(c) - record.updated > SENDING_STALE_SECONDS ? "failed" : "checking";
   // A run that never reported back reads as failed: the checks couldn't finish.
   if (state === "checking" && Number.isSafeInteger(record.sent) && seconds(c) - record.sent > CHECKING_TIMEOUT_SECONDS) {
     state = "failed";
@@ -1051,14 +1131,19 @@ async function startWorkflow(c, id) {
   const repo = c.cfg.repository;
   const token = await installationToken(c);
   const response = await githubCall(c, "POST", `/repos/${repo}/actions/workflows/${c.cfg.workflow}/dispatches`, token,
-    { ref: "main", inputs: { submission: id } });
-  if (response.status === 204) return null;
+    // With the run's details asked for, GitHub answers 200 and names the run; without them it answers 204.
+    { ref: "main", inputs: { submission: id }, return_run_details: true });
+  if (response.status === 204) return { url: null, id: null };
   if (response.status === 200) {
     const value = await response.json().catch(() => null);
     const prefix = `https://github.com/${repo}/actions/runs/`;
     const url = value && typeof value.html_url === "string" ? value.html_url : null;
-    // Only a run page of this repository is kept, so the status view never shows another link.
-    return url && url.startsWith(prefix) && /^[0-9]+(\/attempts\/[0-9]+)?$/.test(url.slice(prefix.length)) ? url : null;
+    const run = value && Number.isSafeInteger(value.workflow_run_id) && value.workflow_run_id > 0 ? String(value.workflow_run_id) : null;
+    return {
+      // Only a run page of this repository is kept, so the status view never shows another link.
+      url: url && url.startsWith(prefix) && /^[0-9]+(\/attempts\/[0-9]+)?$/.test(url.slice(prefix.length)) ? url : null,
+      id: run,
+    };
   }
   if (response.status === 401) memory.install = null;
   throw new Error("dispatch " + response.status);
@@ -1166,11 +1251,16 @@ async function workflowRoute(c) {
   if ((shape === "result") !== (method === "POST") || (method !== "GET" && method !== "POST")) return notAllowed();
 
   // The token is checked before anything about the submission is looked up or said.
-  await requireWorkflow(c, c.cfg.workflow);
+  const claims = await requireWorkflow(c, c.cfg.workflow);
   const record = await getRecord(c, id);
   // Only a submission that was sent and hasn't had its result is handed out. The stored state counts here, not the
   // 30-minute reading, so a slow run can still deliver its result.
   if (!record || record.state !== "checking") return errorJson(404, "not-found", SAY.notFound);
+  // A run may read and answer only the submission it was started for: a token from one run is no use for another
+  // maker's upload. Held to whenever GitHub said which run it started (a later attempt of a run keeps its ID).
+  if (typeof record.run_id === "string" && String(claims.run_id) !== record.run_id) {
+    return errorJson(404, "not-found", SAY.notFound);
+  }
 
   if (shape === "record") return intakeRecord(record);
   if (shape === "theme") return intakeBytes(c, pieceKey(id, "theme"));

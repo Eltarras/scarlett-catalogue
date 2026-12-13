@@ -324,6 +324,51 @@ test("one submission sent many times at once starts the checks once", async () =
   assert.equal(sent.filter((r) => r.status === 409).length, 7);
   assert.equal(world.web.to("POST", `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`).length, 1);
   assert.equal(world.db.count("sent:all"), 1);
+  assert.equal(world.db.record(id).state, "checking");
+});
+
+test("sends either side of midnight start the checks once too", async () => {
+  const world = setup();
+  const before = Date.UTC(2026, 11, 13, 23, 59, 59);
+  world.clock.now = before;
+  const session = await world.session();
+  const id = await createDraft(world, session);
+  await uploadAll(world, session, id);
+  // A clock that reads 23:59:59 and 00:00:01 in turn: the day's counts can't be what holds the second send back.
+  let reads = 0;
+  Object.defineProperty(world.clock, "now", { configurable: true, get: () => before + (reads++ % 2) * 2000 });
+  const sent = await Promise.all(Array.from({ length: 8 }, () => world.request("POST", `/submissions/${id}/send`, { session })));
+  Object.defineProperty(world.clock, "now", { configurable: true, writable: true, value: before + 2000 });
+  assert.equal(sent.filter((r) => r.status === 202).length, 1);
+  assert.equal(sent.filter((r) => r.status === 409).length, 7);
+  assert.equal(world.web.to("POST", `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`).length, 1);
+  assert.equal(world.db.record(id).state, "checking");
+});
+
+test("a send that was cut off is never started again and reads as failed", async () => {
+  const world = setup();
+  const session = await world.session();
+  const id = await createDraft(world, session);
+  await uploadAll(world, session, id);
+  // The checks start, then the last write of the record fails: it is left "sending".
+  const dispatch = `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`;
+  world.web.on("POST", dispatch, () => {
+    world.db.failOnce = 1;
+    return jsonResponse(200, { workflow_run_id: 42, html_url: RUN_URL });
+  });
+  assert.equal((await world.request("POST", `/submissions/${id}/send`, { session })).status, 500);
+  assert.equal(world.db.column(id, "state"), "sending");
+  const read = async () => (await (await world.request("GET", `/submissions/${id}`, { session })).json()).state;
+  assert.equal(await read(), "checking");
+  // The run that was started finds nothing to check.
+  assert.equal((await world.request("GET", `/intake/${id}`, { token: world.oidc() })).status, 404);
+
+  world.clock.now += 121 * 1000;
+  assert.equal(await read(), "failed");
+  const again = await world.request("POST", `/submissions/${id}/send`, { session });
+  assert.equal(again.status, 409);
+  assert.equal(await errorOf(again), "already-sent");
+  assert.equal(world.web.to("POST", dispatch).length, 1);
 });
 
 test("when the checks can't be started the counts go back down", async () => {
@@ -360,11 +405,10 @@ test("a count that fails half way leaves nothing raised and nothing started", as
   const id = await createDraft(world, session);
   await uploadAll(world, session, id);
   const owner = world.db.record(id).owner;
-  // Sending raises three counts, one call each: the third one fails.
-  world.db.failOnce = 3;
+  // Sending reads the record, takes it, then raises two counts, one call each: the second count fails.
+  world.db.failOnce = 4;
   const failed = await world.request("POST", `/submissions/${id}/send`, { session });
   assert.equal(failed.status, 500);
-  assert.equal(world.db.count(`once:${id}`), 0);
   assert.equal(world.db.count(`sent:${owner}`), 0);
   assert.equal(world.db.count("sent:all"), 0);
   assert.equal(world.web.to("POST", `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`).length, 0);
@@ -464,6 +508,59 @@ test("a piece can be uploaded once only", async () => {
   assert.equal(await errorOf(again), "already-sent");
 });
 
+test("one piece sent many times at once is written once", async () => {
+  const world = setup();
+  const session = await world.session();
+  const id = await createDraft(world, session);
+  const writes = world.kv.writes;
+  const put = () => world.request("PUT", `/submissions/${id}/theme`, {
+    session, body: THEME_BYTES, headers: { "Content-Length": String(THEME_BYTES.length) },
+  });
+  const all = await Promise.all(Array.from({ length: 6 }, put));
+  assert.equal(all.filter((r) => r.status === 204).length, 1);
+  assert.equal(all.filter((r) => r.status === 409).length, 5);
+  assert.equal(world.kv.writes, writes + 1);
+});
+
+test("a body that isn't as long as it announced is stored nowhere", async () => {
+  const world = setup();
+  const session = await world.session();
+  const id = await createDraft(world, session);
+  const announced = String(THEME_BYTES.length);
+  const longer = new Uint8Array(THEME_BYTES.length + 1);
+  longer.set(THEME_BYTES);
+  for (const body of [longer, THEME_BYTES.slice(0, THEME_BYTES.length - 1)]) {
+    // The header says one size, the body is another: sent as a stream, as a client that lies would.
+    const response = await world.request("PUT", `/submissions/${id}/theme`, {
+      session, body: new Response(body).body, headers: { "Content-Length": announced },
+    });
+    assert.equal(response.status, 502);
+    assert.equal(await errorOf(response), "storage");
+    assert.equal(world.kv.map.size, 0);
+  }
+  // The piece wasn't used up by the failures.
+  const good = await world.request("PUT", `/submissions/${id}/theme`, {
+    session, body: THEME_BYTES, headers: { "Content-Length": announced },
+  });
+  assert.equal(good.status, 204);
+  assert.equal(world.kv.map.size, 1);
+});
+
+test("a write that fails leaves the piece free to send again", async () => {
+  const world = setup();
+  const session = await world.session();
+  const id = await createDraft(world, session);
+  const put = () => world.request("PUT", `/submissions/${id}/theme`, {
+    session, body: THEME_BYTES, headers: { "Content-Length": String(THEME_BYTES.length) },
+  });
+  world.kv.failPuts = 1;
+  const failed = await put();
+  assert.equal(failed.status, 502);
+  assert.equal(await errorOf(failed), "storage");
+  assert.equal((await put()).status, 204);
+  assert.equal((await put()).status, 409);
+});
+
 test("another account's submission reads as missing everywhere", async () => {
   const world = setup();
   const session = await world.session();
@@ -518,7 +615,7 @@ test("sending starts the workflow as the App and marks the submission checking",
   assert.deepEqual(JSON.parse(token.body), { repositories: ["scarlett-catalogue"], permissions: { actions: "write" } });
   const [dispatch] = world.web.to("POST", `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`);
   assert.equal(dispatch.headers.get("Authorization"), "Bearer ghs_installation");
-  assert.deepEqual(JSON.parse(dispatch.body), { ref: "main", inputs: { submission: id } });
+  assert.deepEqual(JSON.parse(dispatch.body), { ref: "main", inputs: { submission: id }, return_run_details: true });
 
   const status = await (await world.request("GET", `/submissions/${id}`, { session })).json();
   assert.deepEqual(status, {

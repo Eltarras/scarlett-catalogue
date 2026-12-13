@@ -49,6 +49,7 @@ export function oidcClaims(overrides = {}, now = START) {
     repository_id: REPO_ID,
     ref: "refs/heads/main",
     workflow_ref: `${REPO}/.github/workflows/upload.yml@refs/heads/main`,
+    run_id: "42",
     ...overrides,
   };
 }
@@ -171,6 +172,7 @@ export class FakeKV {
     this.map = new Map();
     this.writes = 0;
     this.deletes = 0;
+    this.failPuts = 0; // this many writes fail, after their value was read
   }
 
   live(key) {
@@ -196,6 +198,10 @@ export class FakeKV {
       expiration = Math.floor(this.clock.now / 1000) + options.expirationTtl;
     } else if (options.expiration !== undefined) {
       expiration = options.expiration;
+    }
+    if (this.failPuts > 0) {
+      this.failPuts--;
+      throw new Error("KV PUT failed: the test failed this write");
     }
     this.writes++;
     this.map.set(key, { bytes, metadata: options.metadata ?? null, expiration, options });

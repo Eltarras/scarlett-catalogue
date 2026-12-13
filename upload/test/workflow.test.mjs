@@ -261,6 +261,32 @@ test("result: no webhook set, no post", async () => {
   assert.equal(world.web.calls.filter((c) => c.url.includes("webhooks")).length, 0);
 });
 
+test("a run reads and answers only the submission it was started for", async () => {
+  const world = setup();
+  const { id } = await sentSubmission(world);
+  const other = world.oidc({ run_id: "43" });
+  for (const path of [`/intake/${id}`, `/intake/${id}/theme`, `/intake/${id}/shots/1`]) {
+    assert.equal((await world.request("GET", path, { token: other })).status, 404, path);
+  }
+  const answer = { ok: false, check_only: false, entry: null, version: null, report: "x", pull: null, failed: false };
+  assert.equal((await world.request("POST", `/intake/${id}/result`, { token: other, body: answer })).status, 404);
+  assert.equal(world.db.record(id).state, "checking");
+  // A later attempt of the same run has the same run ID.
+  assert.equal((await world.request("GET", `/intake/${id}`, { token: world.oidc({ run_id: "42", run_attempt: "2" }) })).status, 200);
+  assert.equal((await world.request("POST", `/intake/${id}/result`, { token: world.oidc(), body: answer })).status, 204);
+});
+
+test("when GitHub didn't say which run it started, the upload workflow's token is enough", async () => {
+  const dispatch = `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`;
+  for (const answer of [() => new Response(null, { status: 204 }), () => jsonResponse(200, { workflow_run_id: "42; drop" })]) {
+    const world = setup();
+    world.web.on("POST", dispatch, answer);
+    const { id } = await sentSubmission(world);
+    assert.equal(world.db.record(id).run_id, null);
+    assert.equal((await world.request("GET", `/intake/${id}`, { token: world.oidc({ run_id: "43" }) })).status, 200);
+  }
+});
+
 test("result needs the upload workflow's token", async () => {
   const world = setup();
   const { id } = await sentSubmission(world);

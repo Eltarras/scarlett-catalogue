@@ -36,13 +36,20 @@ The full shapes are in the contract the page, the Worker and the workflow share.
 
 ## What it stores
 
-The files wait in one KV namespace, bound as `STORE`. The submissions' records and the day's counts are in a D1 database, bound as `DB`: a limit needs a count that two requests at the same moment can't both read as the same number, and a submission's state must read the same for every request, and KV gives neither. The Worker makes its two tables itself and clears what is past its time on the first request of each day.
+The files wait in one KV namespace, bound as `STORE`. The submissions' records and the day's counts are in a D1 database, bound as `DB`: a limit needs a count that two requests at the same moment can't both read as the same number, and a submission's state must read the same for every request, and KV gives neither. The Worker makes its three tables itself and clears what is past its time on the first request of each day.
 
 | Where | What | Kept for |
 | --- | --- | --- |
 | KV `sub/<id>/theme`, `sub/<id>/shot/<n>` | The files. | 1 day, or until the result arrives |
 | D1 `submissions` | One row a submission: an owner hash, what was sent (file name and sizes, tags, source link), the state and the result. | 30 days |
-| D1 `counters`: `new:…`, `bytes:…`, `sent:…`, `check:…`, `once:<id>` | Today's counts: uploads started and their announced bytes, themes sent for review, full checks, and that a submission is sent once. By owner hash and for everyone. | 2 days |
+| D1 `pieces` | One row for each file of a submission that was taken in: the submission's ID and which file. Nothing about the maker. | 2 days |
+| D1 `counters`: `new:…`, `bytes:…`, `sent:…`, `check:…` | Today's counts: uploads started and their announced bytes, themes sent for review, full checks. By owner hash and for everyone. | 2 days |
+
+Three things happen once however many requests ask at the same moment, each because one guarded statement in D1 lets one of them through. A file is written once: its row in `pieces` is claimed before the bytes go to KV, and the bytes are held to the announced length on the way. A submission is sent once: its row goes from `draft` to `sending` before the workflow is started, and to `checking` after; if the service is cut off in between, the row stays `sending`, reads as failed after two minutes, and the theme is uploaded again. A result is taken once: the row leaves `checking` with it.
+
+Who owns a theme ID is not decided here. The key of `submissions` is the random ID of one upload, not the theme's ID, and no table holds theme IDs, so nothing in D1 stops two accounts from sending the same theme ID. The catalogue decides. A listed ID belongs to the owner hashes in its `entry.json` on `main`, and the checks refuse an upload from anyone else. An ID that is still in review is held by its one branch, `submit/theme/<id>`: the workflow doesn't hand that branch to another owner while its pull request is open or while it was pushed in the last 15 minutes.
+
+A run of the upload workflow can read and answer only the submission it was started for: GitHub names the run when the Worker starts it, and the run's token must carry that run's ID.
 
 The owner hash is an HMAC of the Discord ID. The Discord ID and the Discord name are stored nowhere; they are in the signed session the browser holds for an hour. The Discord access token is revoked as soon as the account is known and is never stored. Nothing is logged but the kind of an unexpected error.
 
