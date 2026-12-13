@@ -1,0 +1,23 @@
+{
+  "surface": "shell",
+  "variants": {
+    "default": {
+      "type": "layer",
+      "focus": { "start": "content" },
+      "children": [
+        { "type": "part", "name": "shell.backdrop" },
+        { "type": "part", "name": "shell.content", "id": "content", "down": "power" },
+        { "type": "layer", "id": "header", "alignY": "bottom", "height": 88, "padding": [40, 0], "children": [
+          { "type": "part", "name": "shell.profile", "align": "left" },
+          { "type": "tabStrip", "align": "center", "dot": "above" },
+          { "type": "stack", "id": "status", "orientation": "horizontal", "spacing": 14, "align": "right", "children": [
+            { "type": "part", "name": "shell.downloads", "id": "downloads", "right": "settings", "up": "content", "back": "content" },
+            { "type": "statusArea", "alignY": "center" },
+            { "type": "clock", "alignY": "center", "margin": [0, 0, 6, 0] },
+            { "type": "part", "name": "shell.settings", "id": "settings", "left": "downloads", "right": "power", "up": "content", "back": "content" },
+            { "type": "part", "name": "shell.power", "id": "power", "left": "settings", "up": "content", "back": "content" } ] } ] },
+        { "type": "hints", "align": "topRight", "height": 48, "padding": [40, 0] }
+      ]
+    }
+  }
+}

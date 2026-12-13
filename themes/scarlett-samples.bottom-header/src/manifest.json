@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "kind": "theme",
+  "apiVersion": 1,
+  "id": "scarlett-samples.bottom-header",
+  "name": "Bottom header",
+  "version": "1.0.0",
+  "theme": "theme.json",
+  "description": "The header and its tabs along the bottom of the screen, the button hints at the top right. A sample from the theme guide.",
+  "author": "Scarlett guide"
+}
