@@ -140,6 +140,9 @@ jobs:
       - name: What the checks said
         id: result
         if: needs.check.result == 'success' && needs.check.outputs.taken == 'true'
+        # A run's log shows these two values. That gives nothing away here: the form's report is posted on the
+        # public issue whatever the checks said. The upload workflow, whose reports are private until they are a
+        # pull request, hands them on only then.
         env:
           RESULT: ${{ needs.check.outputs.result }}
           REPORT: ${{ needs.check.outputs.report }}
