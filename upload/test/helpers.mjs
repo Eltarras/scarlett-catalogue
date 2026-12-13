@@ -227,7 +227,6 @@ export function setup({ env: extra = {}, index = indexWith([]) } = {}) {
   // Discord.
   web.on("POST", "https://discord.com/api/v10/oauth2/token/revoke", () => new Response(null, { status: 200 }));
   web.on("POST", "https://discord.com/api/v10/oauth2/token", () => jsonResponse(200, { access_token: "discord-access", token_type: "Bearer" }));
-  web.on("GET", "https://discord.com/api/v10/users/@me/guilds/", () => jsonResponse(200, { roles: [] }));
   web.on("GET", "https://discord.com/api/v10/users/@me", () => jsonResponse(200, { id: USER, username: "maker", global_name: "Maker One" }));
   web.on("POST", WEBHOOK, () => new Response(null, { status: 204 }));
   // GitHub.

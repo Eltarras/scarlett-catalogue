@@ -158,7 +158,7 @@ test("result: review posts to Discord, sets the wait key and deletes the bytes",
   const posts = world.web.to("POST", WEBHOOK);
   assert.equal(posts.length, 1);
   assert.equal(posts[0].body, JSON.stringify({
-    content: `<@${USER}> sent **maker.neon-night** 1.2.0 for review: ${PULL_URL}`,
+    content: `**maker.neon-night** 1.2.0 was sent for review by <@${USER}>: ${PULL_URL}`,
     allowed_mentions: { users: [USER] },
   }));
 });
@@ -171,8 +171,8 @@ test("result: a theme name from the workflow is made inert", async () => {
     name: "@everyone [click](https://evil.example) `code` **bold**",
   });
   const { content, allowed_mentions } = JSON.parse(world.web.to("POST", WEBHOOK)[0].body);
-  assert.equal(content, `<@${USER}> sent **everyone clickhttps//evil.example code bold** 1.0 for review: ${PULL_URL}`);
-  assert.doesNotMatch(content.split(" for review")[0].slice(`<@${USER}>`.length), /[@`[\]()]|:\/\//);
+  assert.equal(content, `**everyone clickhttps//evil.example code bold** 1.0 was sent for review by <@${USER}>: ${PULL_URL}`);
+  assert.doesNotMatch(content.split("**")[1], /[@`[\]()*]|:\/\//);
   assert.deepEqual(allowed_mentions, { users: [USER] });
 });
 

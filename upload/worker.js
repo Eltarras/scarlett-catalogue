@@ -158,13 +158,10 @@ function config(env) {
   const testers = new Set(
     (typeof env.TESTERS === "string" ? env.TESTERS : "").split(",").map((s) => s.trim()).filter((s) => DISCORD_ID_RE.test(s)),
   );
-  const guild = typeof env.DISCORD_GUILD_ID === "string" && DISCORD_ID_RE.test(env.DISCORD_GUILD_ID.trim())
-    ? env.DISCORD_GUILD_ID.trim() : null;
   const uploadPage = text("UPLOAD_PAGE").split("#")[0];
   return {
     open: env.OPEN === "true",
     testers,
-    guild,
     repository: text("REPOSITORY"),
     repositoryId: text("REPOSITORY_ID"),
     workflow: text("WORKFLOW"),
@@ -399,7 +396,8 @@ async function login(c) {
   const clientId = c.env.DISCORD_CLIENT_ID;
   if (typeof clientId !== "string" || !DISCORD_ID_RE.test(clientId)) throw new Refusal(500, "not-configured", SAY.notConfigured);
   const state = randomHex(16);
-  const scope = c.cfg.guild ? "identify guilds.members.read" : "identify";
+  // The least Discord gives: who the account is. Any Discord account may sign in.
+  const scope = "identify";
   const target = new URL(DISCORD_AUTHORIZE);
   target.searchParams.set("response_type", "code");
   target.searchParams.set("client_id", clientId);
@@ -440,11 +438,6 @@ async function callback(c) {
     if (!user || user.status !== 200) return back("error=failed");
     const me = await user.json().catch(() => null);
     if (!me || typeof me.id !== "string" || !DISCORD_ID_RE.test(me.id)) return back("error=failed");
-    if (c.cfg.guild) {
-      const member = await discordGet(c, `/users/@me/guilds/${c.cfg.guild}/member`, accessToken);
-      if (!member) return back("error=failed");
-      if (member.status !== 200) return back("error=not-member");
-    }
     const name = displayName(me);
     return back("session=" + (await makeSession(c, me.id, name)));
   } finally {
@@ -539,7 +532,6 @@ function notAllowed() {
 function configAnswer(c) {
   return json(200, {
     open: c.cfg.open,
-    membership: c.cfg.guild !== null,
     limits: { account: c.cfg.perAccount, total: c.cfg.total },
     caps: { theme: CAPS.theme, shot: CAPS.shot, shots: CAPS.shots },
   });
@@ -1157,7 +1149,7 @@ async function result(c, record) {
 
   if (state === "review") {
     const title = inert(body.name || body.entry);
-    await postDiscord(c, record.discord, `<@${record.discord}> sent **${title}** ${body.version} for review: ${body.pull}`);
+    await postDiscord(c, record.discord, `**${title}** ${body.version} was sent for review by <@${record.discord}>: ${body.pull}`);
   }
   return empty(204);
 }

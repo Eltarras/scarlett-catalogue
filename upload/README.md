@@ -12,7 +12,7 @@ For the page (JSON, CORS for `SITE_ORIGIN` only, `Authorization: Bearer <session
 
 | Call | What |
 | --- | --- |
-| `GET /config` | Whether uploads are open, whether Discord server membership is needed, the limits and size caps. |
+| `GET /config` | Whether uploads are open, the limits and size caps. |
 | `GET /login` | Sends the browser to Discord's sign-in. |
 | `GET /callback` | Discord sends the browser back here; it goes on to the upload page with `#session=…` or `#error=…`. |
 | `GET /me` | The signed-in name, uploads left today, and whether this account may upload. |
@@ -53,7 +53,6 @@ The owner hash is an HMAC of the Discord ID. The raw Discord ID is kept only in 
 Text variables:
 
 - `DISCORD_CLIENT_ID`: the Discord application's ID.
-- `DISCORD_GUILD_ID`: optional. When set, only members of that Discord server can sign in.
 - `GITHUB_APP_CLIENT_ID`: the GitHub App's client ID.
 - `OPEN`: `"true"` lets everyone upload. Anything else lets only `TESTERS` upload.
 - `TESTERS`: optional. Discord IDs, separated by commas, who may upload while it isn't open.
@@ -69,7 +68,7 @@ Secrets (set as encrypted variables, never in `wrangler.toml`):
 
 `SESSION_KEY` and `OWNER_KEY` must be at least 16 characters; the service refuses to work otherwise.
 
-The GitHub App needs the Actions: write permission on the catalogue repository, and nothing else. In the Discord application, add `<worker origin>/callback` as a redirect.
+The GitHub App needs the Actions: write permission on the catalogue repository, and nothing else. In the Discord application, add `<worker origin>/callback` as a redirect. Sign-in asks Discord for `identify` only; any Discord account may sign in.
 
 ## Tests
 

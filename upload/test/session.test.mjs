@@ -80,10 +80,10 @@ test("/login redirects to Discord with state in a cookie", async () => {
   assert.equal(response.headers.get("Set-Cookie"), `state=${state}; Max-Age=600; HttpOnly; Secure; SameSite=Lax; Path=/callback`);
 });
 
-test("/login asks for membership reading when a guild is set", async () => {
+test("/login asks Discord for the account's identity and nothing else", async () => {
   const world = setup({ env: { DISCORD_GUILD_ID: "222222222222222222" } });
   const response = await world.request("GET", "/login");
-  assert.equal(new URL(response.headers.get("Location")).searchParams.get("scope"), "identify guilds.members.read");
+  assert.equal(new URL(response.headers.get("Location")).searchParams.get("scope"), "identify");
 });
 
 const STATE = "0123456789abcdef0123456789abcdef";
@@ -144,20 +144,11 @@ test("/callback success: exchanges, reads the account, revokes the token, sends 
   assert.equal(world.kv.map.size, 0);
 });
 
-test("/callback: not a member of the server", async () => {
-  const world = setup({ env: { DISCORD_GUILD_ID: "222222222222222222" } });
-  world.web.on("GET", "https://discord.com/api/v10/users/@me/guilds/222222222222222222/member",
-    () => new Response('{"message":"Unknown Guild"}', { status: 404 }));
-  const response = await callback(world, `code=c&state=${STATE}`);
-  assert.equal(fragment(response), "error=not-member");
-  assert.equal(world.web.to("POST", "https://discord.com/api/v10/oauth2/token/revoke").length, 1);
-});
-
-test("/callback: a member of the server", async () => {
+test("/callback: any Discord account signs in, and no server is asked about", async () => {
   const world = setup({ env: { DISCORD_GUILD_ID: "222222222222222222" } });
   const response = await callback(world, `code=c&state=${STATE}`);
   assert.match(fragment(response), /^session=/);
-  assert.equal(world.web.to("GET", "https://discord.com/api/v10/users/@me/guilds/222222222222222222/member").length, 1);
+  assert.equal(world.web.calls.filter((call) => call.url.includes("/guilds/")).length, 0);
 });
 
 test("/callback: Discord refuses the code", async () => {

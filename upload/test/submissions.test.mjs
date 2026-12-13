@@ -14,15 +14,15 @@ async function errorOf(response) {
 }
 
 test("/config answers without a session", async () => {
-  const world = setup({ env: { OPEN: "false", DISCORD_GUILD_ID: "222222222222222222" } });
+  const world = setup({ env: { OPEN: "false" } });
   const response = await world.request("GET", "/config");
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
-    open: false, membership: true, limits: { account: 3, total: 50 }, caps: { theme: 8388608, shot: 4194304, shots: 5 },
+    open: false, limits: { account: 3, total: 50 }, caps: { theme: 8388608, shot: 4194304, shots: 5 },
   });
   const open = setup({ env: { DAILY_PER_ACCOUNT: "5", DAILY_TOTAL: "9" } });
   assert.deepEqual(await (await open.request("GET", "/config")).json(), {
-    open: true, membership: false, limits: { account: 5, total: 9 }, caps: { theme: 8388608, shot: 4194304, shots: 5 },
+    open: true, limits: { account: 5, total: 9 }, caps: { theme: 8388608, shot: 4194304, shots: 5 },
   });
 });
 
