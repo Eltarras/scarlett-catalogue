@@ -1,7 +1,9 @@
 // Shared set-up for the Worker's tests: an in-memory KV, a fake web that plays Discord, GitHub and the catalogue's
 // index, RSA keys for the GitHub App and for GitHub's OIDC tokens, and a clock the tests move.
 import { generateKeyPairSync, createPrivateKey, sign as nodeSign, createPublicKey, verify as nodeVerify } from "node:crypto";
-import worker, { __test } from "../worker.js";
+import worker from "../worker.js";
+
+const __test = worker.__test;
 
 export { worker, __test };
 

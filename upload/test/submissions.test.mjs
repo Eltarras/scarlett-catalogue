@@ -274,7 +274,7 @@ test("sending starts the workflow as the App and marks the submission checking",
   }
   const [token] = world.web.to("POST", "https://api.github.com/app/installations/99/access_tokens");
   assert.equal(token.headers.get("Authorization"), "Bearer " + jwt);
-  assert.deepEqual(JSON.parse(token.body), { permissions: { actions: "write" } });
+  assert.deepEqual(JSON.parse(token.body), { repositories: ["scarlett-catalogue"], permissions: { actions: "write" } });
   const [dispatch] = world.web.to("POST", `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`);
   assert.equal(dispatch.headers.get("Authorization"), "Bearer ghs_installation");
   assert.deepEqual(JSON.parse(dispatch.body), { ref: "main", inputs: { submission: id } });
@@ -396,4 +396,14 @@ test("unknown paths and methods", async () => {
   assert.equal((await world.request("DELETE", "/submissions", { session })).status, 405);
   assert.equal((await world.request("GET", "/submissions/NOT-AN-ID", { session })).status, 404);
   assert.equal((await world.request("POST", "/config")).status, 405);
+});
+
+test("a check needs no screenshots, a submission needs at least one", async () => {
+  const world = setup();
+  const session = await world.session();
+  const checked = await world.request("POST", "/submissions", { session, body: submissionBody({ shots: [], check_only: true }) });
+  assert.equal(checked.status, 201);
+  const refused = await world.request("POST", "/submissions", { session, body: submissionBody({ shots: [] }) });
+  assert.equal(refused.status, 400);
+  assert.equal(await errorOf(refused), "invalid");
 });

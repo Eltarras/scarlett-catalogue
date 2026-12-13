@@ -104,7 +104,7 @@ const memory = { jwks: null, appKey: null, install: null };
 // ---------------------------------------------------------------------------------------------------------------
 // Entry point
 
-export default {
+const worker = {
   async fetch(request, env, ctx) {
     const c = context(request, env);
     const path = c.url.pathname;
@@ -119,6 +119,8 @@ export default {
     return withCors(await guard(c, () => pageRoute(c)), c);
   },
 };
+
+export default worker;
 
 async function guard(c, handler) {
   try {
@@ -583,8 +585,14 @@ function validateSubmission(body) {
   if (!/^[^.].*\.(scarlett-theme|zip)$/i.test(file.name)) throw new Refusal(415, "wrong-type", SAY.fileName);
   if (file.size > CAPS.theme) throw new Refusal(413, "too-large", SAY.themeTooLarge);
 
-  const shots = body.shots;
-  if (!Array.isArray(shots) || shots.length < 1 || shots.length > CAPS.shots) throw new Refusal(400, "invalid", SAY.shotCount);
+  const checkOnly = body.check_only === undefined ? false : body.check_only;
+  if (typeof checkOnly !== "boolean") throw new Refusal(400, "invalid", SAY.invalid);
+
+  // A check needs no screenshots; a submission needs one to five.
+  const shots = body.shots === undefined && checkOnly ? [] : body.shots;
+  if (!Array.isArray(shots) || shots.length > CAPS.shots || (shots.length < 1 && !checkOnly)) {
+    throw new Refusal(400, "invalid", SAY.shotCount);
+  }
   for (const shot of shots) {
     if (!shot || typeof shot !== "object" || !isSize(shot.size)) throw new Refusal(400, "invalid", SAY.invalid);
     if (!SHOT_TYPES.includes(shot.type)) throw new Refusal(415, "wrong-type", SAY.shotType);
@@ -600,8 +608,6 @@ function validateSubmission(body) {
   const source = body.source === undefined || body.source === null ? "" : body.source;
   if (typeof source !== "string" || !validSource(source)) throw new Refusal(400, "invalid", SAY.source);
 
-  const checkOnly = body.check_only === undefined ? false : body.check_only;
-  if (typeof checkOnly !== "boolean") throw new Refusal(400, "invalid", SAY.invalid);
   const confirm = body.confirm && typeof body.confirm === "object" ? body.confirm : {};
   const confirmed = confirm.own === true && confirm.names === true && confirm.rules === true;
   if (!checkOnly && !confirmed) throw new Refusal(400, "invalid", SAY.confirm);
@@ -881,7 +887,9 @@ async function installationToken(c) {
   const found = await installation.json();
   if (!found || !Number.isSafeInteger(found.id)) throw new Error("installation id");
 
-  const issued = await githubCall(c, "POST", `/app/installations/${found.id}/access_tokens`, jwt, { permissions: { actions: "write" } });
+  const issued = await githubCall(c, "POST", `/app/installations/${found.id}/access_tokens`, jwt,
+    // Narrowed to this one repository and this one permission, whatever the App is installed on.
+    { repositories: [c.cfg.repository.split("/")[1]], permissions: { actions: "write" } });
   if (issued.status !== 201) throw new Error("access token " + issued.status);
   const value = await issued.json();
   const until = Date.parse(value && value.expires_at);
@@ -1245,9 +1253,9 @@ async function postDiscord(c, discordId, content) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// For the tests only
+// For the tests only. Kept on the default export: a Worker module's other exports are read as entry points.
 
-export const __test = {
+worker.__test = {
   reset() {
     memory.jwks = null;
     memory.appKey = null;
