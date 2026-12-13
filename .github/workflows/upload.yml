@@ -1,6 +1,6 @@
 # A theme uploaded on Scarlett's website. The upload service (a Cloudflare Worker) holds the files and starts this
 # workflow with the submission's ID; from there it is the same checks, the same report and the same kind of pull
-# request as the "Submit a theme" form. Three jobs:
+# request as the "Test a submission" form. Three jobs:
 #   fetch  can only prove to the upload service that it is this workflow (an OIDC token). It downloads the
 #          submission's description and files with size caps, runs nothing from them, and keeps them as an artifact.
 #   check  touches the submission (runs Scarlett's checker on it). It can only read the repository, holds no secret

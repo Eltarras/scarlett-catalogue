@@ -1,4 +1,4 @@
-# A theme sent through the "Submit a theme" form. Two jobs:
+# A theme sent through the "Test a submission" form (the catalogue's own test road). Two jobs:
 #   check  touches the submission (downloads the attachments, runs Scarlett's checker on them). It can only read, holds
 #          no secret and never saves a cache.
 #   open   can write, and runs nothing from the submission: it copies the checked files onto a branch, opens the pull
