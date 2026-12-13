@@ -22,6 +22,7 @@ folder="${KIND}s/$ID"
 report="$RUNNER_TEMP/said/report.clean.md"
 answer="$RUNNER_TEMP/answer.json"
 ref="refs/heads/$BRANCH"
+IN_FLIGHT_SECONDS=900
 
 # The commit the branch has on origin now, or nothing when there is no such branch.
 remote_tip() {
@@ -50,11 +51,21 @@ while :; do
       continue
     fi
     lease="$(git rev-parse FETCH_HEAD)"
-    # Another maker's submission for this ID and version may still be waiting: never write over it. A branch with
-    # no open pull request is left over from a closed one and may be replaced.
-    if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" != "0" ]; then
-      theirs="$(git show "$lease:$folder/entry.json" 2>/dev/null | jq -c '[.owners[]? | {github, discord}]' 2>/dev/null || true)"
-      if [ -n "$theirs" ] && [ "$theirs" != "$ours" ]; then
+    # Another maker's submission for this ID and version may still be waiting: never write over it. Theirs holds
+    # the branch while its pull request is open, and also while the branch is younger than IN_FLIGHT_SECONDS: a run
+    # pushes first and opens its pull request a moment later, and in that moment the branch has none yet. An older
+    # branch with no open pull request is left over from a closed one and may be replaced. The branch's age is its
+    # commit's own time, which the run that pushed it set.
+    theirs="$(git show "$lease:$folder/entry.json" 2>/dev/null | jq -c '[.owners[]? | {github, discord}]' 2>/dev/null || true)"
+    if [ -n "$theirs" ] && [ "$theirs" != "$ours" ]; then
+      held=no
+      if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" != "0" ]; then
+        held=yes
+      else
+        made="$(git show -s --format=%ct "$lease")"
+        [[ "$made" =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - made )) -lt "$IN_FLIGHT_SECONDS" ] && held=yes
+      fi
+      if [ "$held" = yes ]; then
         jq --arg entry "$ID" --arg version "$VERSION" --arg report "$TAKEN" \
           '. + {ok: false, check_only: false, entry: $entry, version: $version, pull: null, failed: false, report: $report}' \
           "$answer.base" > "$answer"

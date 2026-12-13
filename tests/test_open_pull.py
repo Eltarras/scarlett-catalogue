@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -150,13 +151,16 @@ class OpenPullTest(unittest.TestCase):
         self.put_entry(clone, owners, content, shots)
         return clone
 
-    def rival_branch(self, owners, content="rival"):
-        """Pushes a branch for this ID and version from another checkout; gives its commit."""
+    def rival_branch(self, owners, content="rival", age=0):
+        """Commits a branch for this ID and version in another checkout, `age` seconds ago; gives its commit."""
         clone = self.path("rival")
         self.git(self.tmp, "clone", "--quiet", "--branch", "main", self.origin, clone)
         self.put_entry(clone, owners, content)
         self.git(clone, "add", "-A")
-        self.git(clone, "commit", "--quiet", "-m", "rival")
+        when = f"{int(time.time()) - age} +0000"
+        result = subprocess.run(["git", "commit", "--quiet", "-m", "rival"], cwd=clone, capture_output=True, text=True,
+                                env=dict(self.env, GIT_COMMITTER_DATE=when, GIT_AUTHOR_DATE=when))
+        self.assertEqual(result.returncode, 0, result.stderr)
         return clone, self.git(clone, "rev-parse", "HEAD").strip()
 
     def open_pull(self, head=BRANCH):
@@ -251,8 +255,28 @@ class OpenPullTest(unittest.TestCase):
         self.assertEqual(self.calls("pr", "edit"), [])
         self.assertEqual(self.state()["statuses"], [])
 
+    def test_another_owners_fresh_branch_without_a_pull_request_yet_gets_taken(self):
+        # The other run has pushed and is about to open its pull request.
+        rival, commit = self.rival_branch(DORA, age=60)
+        self.git(rival, "push", "--quiet", "origin", f"HEAD:refs/heads/{BRANCH}")
+        result, answer, _ = self.run_script(self.checkout(ADA, content="mine"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(answer["ok"], False)
+        self.assertEqual(answer["pull"], None)
+        self.assertEqual(self.tip(), commit)
+        self.assertEqual(self.calls("pr", "create"), [])
+        self.assertEqual(self.calls("pr", "edit"), [])
+
+    def test_the_same_makers_fresh_branch_without_a_pull_request_is_updated(self):
+        rival, commit = self.rival_branch(ADA, age=60)
+        self.git(rival, "push", "--quiet", "origin", f"HEAD:refs/heads/{BRANCH}")
+        result, answer, _ = self.run_script(self.checkout(ADA, content="mine"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(answer["ok"], True)
+        self.assertEqual(self.branch_file(f"{VERSION}/package"), "mine")
+
     def test_left_over_branch_without_a_pull_request_is_replaced(self):
-        rival, commit = self.rival_branch(DORA)
+        rival, commit = self.rival_branch(DORA, age=3600)
         self.git(rival, "push", "--quiet", "origin", f"HEAD:refs/heads/{BRANCH}")
         result, answer, _ = self.run_script(self.checkout(ADA, content="mine"))
         self.assertEqual(result.returncode, 0, result.stderr)

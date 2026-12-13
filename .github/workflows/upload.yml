@@ -119,9 +119,9 @@ jobs:
           count="$(jq -r 'if (.shots | type) == "array" then (.shots | length) else 0 end' "$dir/intake.json")"
           [[ "$count" =~ ^[0-9]+$ ]] || { echo "intake.json can't be read."; exit 1; }
           [ "$count" -le 5 ] || count=5
-          need /theme 8388608 120 theme
+          need /theme 1048576 120 theme
           for n in $(seq 1 "$count"); do
-            need "/shots/$n" 4194304 60 "shot-$n"
+            need "/shots/$n" 2097152 60 "shot-$n"
           done
           rm -f "$RUNNER_TEMP/service.h"
           echo "waiting=true" >> "$GITHUB_OUTPUT"
@@ -166,9 +166,12 @@ jobs:
           for name in result.json report.md; do
             [ -f "$out/$name" ] && [ ! -L "$out/$name" ] || { echo "The checks left no $name."; exit 1; }
           done
-          [ "$(stat -c %s "$out/result.json")" -le 262144 ] || { echo "result.json is too large."; exit 1; }
+          # Only the few values the next job needs, and the start of the report: each must fit in an environment
+          # variable there (128 KiB at most), and a list of problems can be long.
+          jq -c '{ok, check_only, id, version, name}' "$out/result.json" > "$RUNNER_TEMP/slim.json"
+          [ "$(stat -c %s "$RUNNER_TEMP/slim.json")" -le 4096 ] || { echo "The result's values are too long."; exit 1; }
           {
-            printf 'result=%s\n' "$(base64 -w0 "$out/result.json")"
+            printf 'result=%s\n' "$(base64 -w0 "$RUNNER_TEMP/slim.json")"
             printf 'report=%s\n' "$(head -c 80000 "$out/report.md" | base64 -w0)"
             if jq -e '.ok == true and .check_only != true' "$out/result.json" > /dev/null 2>&1; then
               echo "submit=true"
@@ -251,7 +254,7 @@ jobs:
               except (binascii.Error, ValueError):
                   return b""
           try:
-              result = json.loads(decoded("RESULT", 262144).decode("utf-8"))
+              result = json.loads(decoded("RESULT", 4096).decode("utf-8"))
           except (ValueError, RecursionError):
               result = {}
           result = result if isinstance(result, dict) else {}
