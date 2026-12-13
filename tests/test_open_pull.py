@@ -116,7 +116,8 @@ class OpenPullTest(unittest.TestCase):
         self.env.update(PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""), FAKE_GH_STATE=self.state_path,
                         FAKE_GH_LOG=self.log_path, GH_REPO=REPO, GITHUB_SERVER_URL="https://github.com",
                         GITHUB_REPOSITORY=REPO, GITHUB_RUN_ID="42", BRANCH=BRANCH, KIND="theme", ID=ENTRY_ID,
-                        VERSION=VERSION, TAKEN=TAKEN, BASE_COMMIT=self.main)
+                        VERSION=VERSION, TAKEN=TAKEN, BASE_COMMIT=self.main,
+                        FOOTER="Sent through the website.")
         self.runs = 0
 
     def tearDown(self):

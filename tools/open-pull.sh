@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# Puts one upload's checked files on its branch, opens or updates the pull request for it, sets the commit status
-# and writes the answer for the upload service. The "Open the pull request" step of .github/workflows/upload.yml
-# runs it in a checkout of main where `catalogue.py apply` has just written the files. Values from the upload reach
-# a command line only as quoted variables.
+# Puts one submission's checked files on its branch, opens or updates the pull request for it, sets the commit status
+# and writes the answer. The "Open the pull request" steps of .github/workflows/upload.yml and intake.yml run it in a
+# checkout of main where `catalogue.py apply` has just written the files. Values from the submission reach a command
+# line only as quoted variables.
 #
 # Environment:
 #   BRANCH, KIND, ID, VERSION   what apply gave out, already checked by it
 #   TAKEN                       the answer's text when another account's submission holds the branch
 #   BASE_COMMIT                 the commit of main the checks ran against (the run's GITHUB_SHA)
+#   FOOTER                      the last lines of the pull request's text: where the submission came from
 #   GH_REPO                     owner/name, for gh and the screenshot links; GH_TOKEN is gh's own
 #   RUNNER_TEMP                 holds said/report.clean.md and answer.json.base; answer.json and pr.md are written there
 #   GITHUB_SERVER_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID   the run the commit status links to
 #
 # Ends with exit code 0 and answer.json written, or with another exit code and no answer.json, so that the
-# workflow's last step tells the upload service the run failed.
+# workflow tells the maker the run failed.
 set -euo pipefail
 
 case "$KIND" in theme) title="Theme: $ID $VERSION" ;; plugin) title="Plugin: $ID $VERSION" ;; *) exit 1 ;; esac
@@ -107,7 +108,7 @@ body="$RUNNER_TEMP/pr.md"
   for shot in "$folder"/shots/[1-5].webp; do
     [ -f "$shot" ] && printf '<img src="https://raw.githubusercontent.com/%s/%s/%s" width="420">\n' "$GH_REPO" "$commit" "$shot"
   done
-  printf '\nSent through the website.\n'
+  printf '\n%s\n' "$FOOTER"
 } > "$body"
 
 if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" = "0" ]; then

@@ -26,6 +26,8 @@ jobs:
       contents: read
     outputs:
       taken: ${{ steps.gate.outputs.taken }}
+      result: ${{ steps.said.outputs.result }}
+      report: ${{ steps.said.outputs.report }}
     steps:
       - name: Are submissions open?
         id: gate
@@ -65,14 +67,40 @@ jobs:
           python tools/catalogue.py prepare --kind theme --submission "$work/submission.json" --incoming "$work/in" \
             --repo . --out "$RUNNER_TEMP/out" --submitter-id "$AUTHOR" --submitter-login "$LOGIN" --owner-id "$OWNER"
 
-      - if: steps.gate.outputs.taken == 'true'
+      # The result and the report go on as job outputs, which nobody can download. Nothing is printed here.
+      - name: Hand on what the checks said
+        id: said
+        if: steps.gate.outputs.taken == 'true'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          for name in result.json report.md; do
+            [ -f "$out/$name" ] && [ ! -L "$out/$name" ] || { echo "The checks left no $name."; exit 1; }
+          done
+          # Only the few values the next job needs, and the start of the report: each must fit in an environment
+          # variable there (128 KiB at most), and a list of problems can be long.
+          jq -c '{ok, check_only}' "$out/result.json" > "$RUNNER_TEMP/slim.json"
+          [ "$(stat -c %s "$RUNNER_TEMP/slim.json")" -le 4096 ] || { echo "The result's values are too long."; exit 1; }
+          {
+            printf 'result=%s\n' "$(base64 -w0 "$RUNNER_TEMP/slim.json")"
+            printf 'report=%s\n' "$(head -c 80000 "$out/report.md" | base64 -w0)"
+            if jq -e '.ok == true and .check_only != true' "$out/result.json" > /dev/null 2>&1; then
+              echo "submit=true"
+            else
+              echo "submit=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      # Only a submission that passed and is to be listed: these are the files the pull request shows a moment later.
+      # A check-only or failed submission leaves nothing anyone can download.
+      - if: steps.said.outputs.submit == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: submission
           path: ${{ runner.temp }}/out
           if-no-files-found: error
           include-hidden-files: false
-          retention-days: 7
+          retention-days: 1
 
   open:
     name: Open the pull request or answer
@@ -85,6 +113,7 @@ jobs:
       pull-requests: write
       issues: write
       statuses: write
+      actions: write   # to delete the run's artifact
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -106,38 +135,42 @@ jobs:
         with:
           python-version: "3.12"
 
-      - if: needs.check.result == 'success' && needs.check.outputs.taken == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: submission
-          path: ${{ runner.temp }}/out
-
-      # Everything below reads the artifact as data. Only what apply has checked again reaches a command line.
+      # Everything below reads what the check job left as data. Only what apply has checked again reaches a command
+      # line.
       - name: What the checks said
         id: result
         if: needs.check.result == 'success' && needs.check.outputs.taken == 'true'
+        env:
+          RESULT: ${{ needs.check.outputs.result }}
+          REPORT: ${{ needs.check.outputs.report }}
         run: |
-          python - "$RUNNER_TEMP/out" >> "$GITHUB_OUTPUT" <<'PY'
-          import json, os, re, sys
+          mkdir -p "$RUNNER_TEMP/said"
+          python - "$RUNNER_TEMP/said" >> "$GITHUB_OUTPUT" <<'PY'
+          import base64, binascii, json, os, re, sys
           out = sys.argv[1]
+          def decoded(name, cap):
+              try:
+                  return base64.b64decode(os.environ.get(name, ""), validate=True)[:cap]
+              except (binascii.Error, ValueError):
+                  return b""
           try:
-              with open(os.path.join(out, "result.json"), encoding="utf-8") as file:
-                  result = json.load(file)
-          except (OSError, ValueError):
+              result = json.loads(decoded("RESULT", 4096).decode("utf-8"))
+          except (ValueError, RecursionError):
+              result = {}
+          if not isinstance(result, dict):
               result = {}
           ok = result.get("ok") is True
           print("ok=" + ("true" if ok else "false"))
           print("submit=" + ("true" if ok and result.get("check_only") is not True else "false"))
           # The report goes into a comment and a pull request: kept short, with nothing that names a person or closes an issue.
-          try:
-              with open(os.path.join(out, "report.md"), encoding="utf-8", errors="replace") as file:
-                  report = file.read(20000)
-          except OSError:
-              report = "The checks left no report."
+          report = decoded("REPORT", 80000).decode("utf-8", errors="replace")[:20000] or "The checks left no report."
           report = report.replace("@", "")
           report = re.sub(r"(?i)\b(close[sd]?|fix(e[sd])?|resolve[sd]?)(\s*:?\s*)#", r"\1\3number ", report)
           with open(os.path.join(out, "report.clean.md"), "w", encoding="utf-8") as file:
               file.write(report)
+          # What the pull request script builds its answer from.
+          with open(os.path.join(os.path.dirname(out), "answer.json.base"), "w", encoding="utf-8") as file:
+              json.dump({}, file)
           PY
 
       - name: Answer on the issue
@@ -145,12 +178,18 @@ jobs:
         env:
           OK: ${{ steps.result.outputs.ok }}
         run: |
-          gh issue comment "$ISSUE" --body-file "$RUNNER_TEMP/out/report.clean.md"
+          gh issue comment "$ISSUE" --body-file "$RUNNER_TEMP/said/report.clean.md"
           if [ "$OK" = "true" ]; then
             gh issue edit "$ISSUE" --remove-label needs-fix || true
           else
             gh issue edit "$ISSUE" --add-label needs-fix || true
           fi
+
+      - if: steps.result.outputs.submit == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: submission
+          path: ${{ runner.temp }}/out
 
       - name: Put the checked files on a branch
         id: apply
@@ -164,57 +203,36 @@ jobs:
           KIND: ${{ steps.apply.outputs.kind }}
           ID: ${{ steps.apply.outputs.id }}
           VERSION: ${{ steps.apply.outputs.version }}
+          BASE_COMMIT: ${{ github.sha }}
           LOGIN: ${{ github.event.issue.user.login }}
-          SERVER: ${{ github.server_url }}
           TAKEN: "Another submission with this ID and version is already waiting for review, from another account. Choose an ID of your own, or ask in the Scarlett Discord if this ID is yours."
+        # The script pushes with a lease, never a blind force, and writes answer.json: ok with the pull request's
+        # link, or not ok with what to tell the maker. If it fails, nothing is said and the run shows as failed.
         run: |
           set -euo pipefail
-          case "$KIND" in theme) title="Theme: $ID $VERSION" ;; plugin) title="Plugin: $ID $VERSION" ;; *) exit 1 ;; esac
-          folder="${KIND}s/$ID"
-          # Another maker's submission for this ID and version may still be waiting: never write over it.
-          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" != "0" ] \
-              && git fetch --quiet origin "refs/heads/$BRANCH" 2>/dev/null; then
-            theirs="$(git show "FETCH_HEAD:$folder/entry.json" 2>/dev/null | jq -c '[.owners[]? | {github, discord}]' 2>/dev/null || true)"
-            ours="$(jq -c '[.owners[]? | {github, discord}]' "$folder/entry.json")"
-            if [ -n "$theirs" ] && [ "$theirs" != "$ours" ]; then
-              gh issue comment "$ISSUE" --body "$TAKEN"
-              gh issue edit "$ISSUE" --add-label needs-fix || true
-              exit 0
-            fi
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout --quiet -B "$BRANCH"
-          git add --all -- "$folder"
-          if git diff --cached --quiet; then
-            gh issue comment "$ISSUE" --body "This is the same as what the catalogue already has, so there is nothing to add."
-            exit 0
-          fi
-          git commit --quiet -m "$title"
-          git push --quiet --force origin "$BRANCH"
-          commit="$(git rev-parse HEAD)"
-
-          body="$RUNNER_TEMP/pr.md"
-          {
-            cat "$RUNNER_TEMP/out/report.clean.md"
-            printf '\n\n'
-            for shot in "$folder"/shots/[1-5].webp; do
-              [ -f "$shot" ] && printf '<img src="https://raw.githubusercontent.com/%s/%s/%s" width="420">\n' "$GH_REPO" "$commit" "$shot"
-            done
-            printf '\nSent in #%s by @%s.\n\nCloses #%s\n' "$ISSUE" "$LOGIN" "$ISSUE"
-          } > "$body"
-
-          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" = "0" ]; then
-            gh pr create --base main --head "$BRANCH" --title "$title" --body-file "$body"
-          else
-            gh pr edit "$BRANCH" --title "$title" --body-file "$body"
-          fi
-          url="$(gh pr view "$BRANCH" --json url --jq .url)"
-          gh api --silent "repos/$GH_REPO/statuses/$commit" -f state=success -f context="Catalogue checks" \
-            -f description="Passed in the intake run, against main at ${GITHUB_SHA:0:9}" \
-            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            || echo "::warning::The commit status couldn't be set."
-          gh issue edit "$ISSUE" --remove-label needs-fix || true
-          gh issue comment "$ISSUE" --body "The checks passed. A person looks at every theme before it is listed; yours is waiting here: $url
+          FOOTER="$(printf 'Sent in #%s by @%s.\n\nCloses #%s' "$ISSUE" "$LOGIN" "$ISSUE")" ./tools/open-pull.sh
+          answer="$RUNNER_TEMP/answer.json"
+          if [ "$(jq -r '.ok' "$answer")" = "true" ]; then
+            url="$(jq -r '.pull' "$answer")"
+            gh issue edit "$ISSUE" --remove-label needs-fix || true
+            gh issue comment "$ISSUE" --body "The checks passed. A person looks at every theme before it is listed; yours is waiting here: $url
 
           To change something before then, edit this issue and attach the new file. The checks run again and the request is updated."
+          else
+            said="$(jq -r '.report' "$answer")"
+            gh issue comment "$ISSUE" --body "$said"
+            if [ "$said" = "$TAKEN" ]; then gh issue edit "$ISSUE" --add-label needs-fix || true; fi
+          fi
+
+      # The artifact held only files that the pull request now shows. It is deleted whatever happened above. Only
+      # artifact IDs pass through the pipe, nothing from it is printed, and the step never fails the job.
+      - name: Delete the run's artifact
+        if: always()
+        run: |
+          gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' 2>/dev/null \
+            | while read -r id; do
+                if [[ "$id" =~ ^[0-9]+$ ]]; then
+                  gh api --silent -X DELETE "repos/$GH_REPO/actions/artifacts/$id" > /dev/null 2>&1 \
+                    || echo "::warning::An artifact of this run couldn't be deleted."
+                fi
+              done || true

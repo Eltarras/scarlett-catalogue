@@ -187,5 +187,39 @@ class UploadWorkflowTest(unittest.TestCase):
         self.assertIsNone(self.jobs["open"].get("concurrency"))
 
 
+class IntakeWorkflowTest(unittest.TestCase):
+    """The owner's test form shares the repository, so it keeps the same two promises."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(os.path.dirname(UPLOAD), "intake.yml"), encoding="utf-8") as file:
+            cls.text = file.read()
+        cls.jobs = parse_yaml(cls.text)["jobs"]
+
+    def all_steps(self):
+        return [step for job in self.jobs.values() for step in job["steps"]]
+
+    def test_only_a_submission_to_list_becomes_an_artifact_and_it_is_deleted(self):
+        uploads = [step for step in self.all_steps() if str(step.get("uses", "")).startswith("actions/upload-artifact")]
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(condition(uploads[0].get("if")), "steps.said.outputs.submit == 'true'")
+        self.assertEqual(str(uploads[0]["with"]["retention-days"]), "1")
+        last = self.jobs["open"]["steps"][-1]
+        self.assertEqual(condition(last.get("if")), "always()")
+        self.assertIn("-X DELETE", last.get("run", ""))
+        self.assertTrue(last.get("run", "").rstrip().endswith("|| true"))
+
+    def test_no_blind_force_push_and_the_script_opens_the_pull_request(self):
+        blind = re.compile(r"--force(?!-with-lease)")
+        for step in self.all_steps():
+            with self.subTest(step=step.get("name")):
+                self.assertIsNone(blind.search(step.get("run", "")))
+        steps = [step for step in self.jobs["open"]["steps"] if step.get("name") == "Open the pull request"]
+        self.assertEqual(len(steps), 1)
+        self.assertIn("./tools/open-pull.sh", steps[0]["run"])
+        self.assertNotIn("git push", steps[0]["run"])
+        self.assertEqual(steps[0]["env"]["BASE_COMMIT"], "${{ github.sha }}")
+
+
 if __name__ == "__main__":
     unittest.main()

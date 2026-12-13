@@ -309,6 +309,7 @@ jobs:
           ID: ${{ steps.apply.outputs.id }}
           VERSION: ${{ steps.apply.outputs.version }}
           BASE_COMMIT: ${{ github.sha }}
+          FOOTER: Sent through the website.
           TAKEN: "Another submission with this ID and version is already waiting for review, from another account. Choose an ID of your own, or ask in the Scarlett Discord if this ID is yours."
         run: ./tools/open-pull.sh
 
