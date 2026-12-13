@@ -29,6 +29,6 @@ A theme's `id` belongs to the account that first submitted it; only that account
 
 ## Licences
 
-Each theme belongs to its maker and is shared under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The tools in `tools/` are under the MIT licence, as Scarlett is.
+Each theme belongs to its maker and is shared under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The catalogue's own tools and workflows are under the MIT licence ([LICENSE](LICENSE)); that file doesn't cover the themes. What a maker agrees to is in [RULES.md](RULES.md).
 
 Scarlett is an independent project. Not affiliated with Microsoft, ASUS or Lenovo.
