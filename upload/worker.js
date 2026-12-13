@@ -63,6 +63,7 @@ const RECORD_SECONDS = 30 * 24 * 60 * 60;
 const BYTES_SECONDS = 24 * 60 * 60;
 const CHECKING_TIMEOUT_SECONDS = 30 * 60;
 const SENDING_STALE_SECONDS = 2 * 60;
+const CLAIM_STALE_SECONDS = 5 * 60;
 const CLOCK_SKEW_SECONDS = 60;
 const JWKS_SECONDS = 60 * 60;
 const JWKS_REFETCH_SECONDS = 60;
@@ -930,19 +931,30 @@ async function putPiece(c, id, piece, number) {
   if (size !== declared) throw new Refusal(400, "invalid", SAY.sizeMismatch);
 
   // Each piece is written once, which keeps the writes per submission bounded. The piece is claimed in D1 first, so
-  // of two requests with the same piece at the same moment one writes; the claim is let go if the write fails.
+  // of two requests with the same piece at the same moment one writes; the claim is let go if the write fails. A
+  // request that is cut off (the client went away) can't let go: its claim can be taken again once it is five
+  // minutes old, longer than any upload here lasts, and only if the piece isn't in storage after all.
   const name = piece === "theme" ? "theme" : `shot/${number}`;
-  if (!(await claimPiece(c, id, name))) throw new Refusal(409, "already-sent", SAY.piecePresent);
+  const key = pieceKey(id, piece, number);
+  const claimed = await claimPiece(c, id, name);
+  if (claimed === null) throw new Refusal(409, "already-sent", SAY.piecePresent);
+  const stored = await c.env.STORE.getWithMetadata(key, { type: "stream" });
+  if (stored && stored.value !== null) {
+    await cancelStream(stored.value);
+    await markPiece(c, id, name, "stored");
+    throw new Refusal(409, "already-sent", SAY.piecePresent);
+  }
   const exact = exactLength(size);
   const piped = c.request.body.pipeTo(exact.writable).catch(() => {});
   try {
-    await c.env.STORE.put(pieceKey(id, piece, number), exact.readable, { expirationTtl: BYTES_SECONDS, metadata: { type, size } });
+    await c.env.STORE.put(key, exact.readable, { expirationTtl: BYTES_SECONDS, metadata: { type, size } });
     await piped;
   } catch (error) {
-    await releasePiece(c, id, name);
+    await markPiece(c, id, name, "free", claimed);
     console.log("upload service: a file wasn't stored", error && error.name);
     throw new Refusal(502, "storage", SAY.pieceFailed);
   }
+  await markPiece(c, id, name, "stored");
   return empty(204);
 }
 
@@ -964,21 +976,32 @@ function exactLength(size) {
   });
 }
 
+// A piece's row in `pieces`: taken 0 is free, 1 is being written since `made`, 2 is stored.
+//
+// Takes the piece for this request: the time of the claim, or null when another request has it or it is stored. A
+// claim that has stood for CLAIM_STALE_SECONDS without ending is taken over.
 async function claimPiece(c, id, name) {
   const { db } = await ready(c);
+  const now = seconds(c);
   const results = await db.batch([
-    db.prepare("INSERT OR IGNORE INTO pieces (id, piece, taken, made) VALUES (?, ?, 0, ?)").bind(id, name, seconds(c)),
-    db.prepare("UPDATE pieces SET taken = 1 WHERE id = ? AND piece = ? AND taken = 0 RETURNING piece").bind(id, name),
+    db.prepare("INSERT OR IGNORE INTO pieces (id, piece, taken, made) VALUES (?, ?, 0, ?)").bind(id, name, now),
+    db.prepare("UPDATE pieces SET taken = 1, made = ? WHERE id = ? AND piece = ? AND (taken = 0 OR (taken = 1 AND made <= ?)) RETURNING piece")
+      .bind(now, id, name, now - CLAIM_STALE_SECONDS),
   ]);
   const rows = results[1] && Array.isArray(results[1].results) ? results[1].results : [];
-  return rows.length === 1;
+  return rows.length === 1 ? now : null;
 }
 
-async function releasePiece(c, id, name) {
+// Ends a claim: "stored" for good, or "free" again, which only the claim made at `claimed` may do (a claim that
+// was taken over in the meantime is no longer this request's to let go). A failure here is lived with: a stored
+// piece left as "being written" is found in storage by the next request, a free one left so frees itself with time.
+async function markPiece(c, id, name, how, claimed) {
   try {
-    await database(c).prepare("UPDATE pieces SET taken = 0 WHERE id = ? AND piece = ?").bind(id, name).run();
+    const db = database(c);
+    if (how === "stored") await db.prepare("UPDATE pieces SET taken = 2 WHERE id = ? AND piece = ?").bind(id, name).run();
+    else await db.prepare("UPDATE pieces SET taken = 0 WHERE id = ? AND piece = ? AND taken = 1 AND made = ?").bind(id, name, claimed).run();
   } catch {
-    console.log("upload service: a file's claim couldn't be let go");
+    console.log("upload service: a file's claim couldn't be ended");
   }
 }
 
@@ -1130,9 +1153,18 @@ async function startWorkflow(c, id) {
   checkRepositorySettings(c);
   const repo = c.cfg.repository;
   const token = await installationToken(c);
-  const response = await githubCall(c, "POST", `/repos/${repo}/actions/workflows/${c.cfg.workflow}/dispatches`, token,
-    // With the run's details asked for, GitHub answers 200 and names the run; without them it answers 204.
-    { ref: "main", inputs: { submission: id }, return_run_details: true });
+  const path = `/repos/${repo}/actions/workflows/${c.cfg.workflow}/dispatches`;
+  const body = { ref: "main", inputs: { submission: id } };
+  // With the run's details asked for, GitHub answers 200 and names the run; without them it answers 204 (API
+  // version 2022-11-28, the one sent here).
+  let response = await githubCall(c, "POST", path, token, { ...body, return_run_details: true });
+  if (response.status === 422) {
+    // 422 is GitHub refusing the request as it is written; nothing was started. Should it ever be that one optional
+    // field it refuses, the same request without it still starts the checks, and the run just isn't named. Tried
+    // once; a second refusal is the answer.
+    await cancelStream(response.body);
+    response = await githubCall(c, "POST", path, token, body);
+  }
   if (response.status === 204) return { url: null, id: null };
   if (response.status === 200) {
     const value = await response.json().catch(() => null);

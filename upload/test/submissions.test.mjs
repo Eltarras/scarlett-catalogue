@@ -546,6 +546,66 @@ test("a body that isn't as long as it announced is stored nowhere", async () => 
   assert.equal(world.kv.map.size, 1);
 });
 
+test("a claim left by a request that was cut off can be taken again after five minutes", async () => {
+  const world = setup();
+  const session = await world.session();
+  const id = await createDraft(world, session);
+  const put = () => world.request("PUT", `/submissions/${id}/theme`, {
+    session, body: THEME_BYTES, headers: { "Content-Length": String(THEME_BYTES.length) },
+  });
+  // What a request leaves when its client goes away mid-upload: the claim, and nothing in storage.
+  world.db.sql.prepare("INSERT INTO pieces (id, piece, taken, made) VALUES (?, 'theme', 1, ?)").run(id, Math.floor(world.clock.now / 1000));
+  assert.equal((await put()).status, 409);
+  world.clock.now += 4 * 60 * 1000;
+  assert.equal((await put()).status, 409);
+  assert.equal(world.kv.writes, 0);
+  world.clock.now += 61 * 1000;
+  const all = await Promise.all([put(), put(), put()]);
+  assert.deepEqual(all.map((r) => r.status).sort(), [204, 409, 409]);
+  assert.equal(world.kv.writes, 1);
+  // Stored now: no age frees it again.
+  world.clock.now += 30 * 60 * 1000;
+  assert.equal((await put()).status, 409);
+  assert.equal(world.kv.writes, 1);
+});
+
+test("an old claim whose piece is in storage after all isn't written again", async () => {
+  const world = setup();
+  const session = await world.session();
+  const id = await createDraft(world, session);
+  const put = () => world.request("PUT", `/submissions/${id}/theme`, {
+    session, body: THEME_BYTES, headers: { "Content-Length": String(THEME_BYTES.length) },
+  });
+  assert.equal((await put()).status, 204);
+  // As if noting it as stored had failed: the row still says "being written".
+  world.db.sql.prepare("UPDATE pieces SET taken = 1 WHERE id = ?").run(id);
+  world.clock.now += 6 * 60 * 1000;
+  const again = await put();
+  assert.equal(again.status, 409);
+  assert.equal(await errorOf(again), "already-sent");
+  assert.equal(world.kv.writes, 1);
+  assert.equal(world.db.sql.prepare("SELECT taken FROM pieces WHERE id = ?").get(id).taken, 2);
+});
+
+test("a late failure doesn't let go of a claim another request took over", async () => {
+  const world = setup();
+  const session = await world.session();
+  const id = await createDraft(world, session);
+  const put = () => world.request("PUT", `/submissions/${id}/theme`, {
+    session, body: THEME_BYTES, headers: { "Content-Length": String(THEME_BYTES.length) },
+  });
+  // The first request's write fails only after another request has taken its claim over (a newer claim time).
+  const realPut = world.kv.put.bind(world.kv);
+  world.kv.put = async () => {
+    world.kv.put = realPut;
+    world.db.sql.prepare("UPDATE pieces SET made = made + 400 WHERE id = ?").run(id);
+    throw new Error("KV PUT failed: the test failed this write");
+  };
+  assert.equal((await put()).status, 502);
+  assert.equal(world.db.sql.prepare("SELECT taken FROM pieces WHERE id = ?").get(id).taken, 1);
+  assert.equal((await put()).status, 409);
+});
+
 test("a write that fails leaves the piece free to send again", async () => {
   const world = setup();
   const session = await world.session();
@@ -643,6 +703,39 @@ test("a 204 from the dispatch is taken, with no run link", async () => {
   const status = await (await world.request("GET", `/submissions/${id}`, { session })).json();
   assert.equal(status.state, "checking");
   assert.equal(status.run, null);
+});
+
+test("a dispatch refused with 422 is tried once more without the run's details", async () => {
+  const world = setup();
+  const dispatch = `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`;
+  world.web.on("POST", dispatch, (request) =>
+    ("return_run_details" in JSON.parse(request.body)
+      ? jsonResponse(422, { message: "Invalid request." })
+      : new Response(null, { status: 204 })));
+  const { id, session } = await sentSubmission(world);
+  const calls = world.web.to("POST", dispatch).map((call) => JSON.parse(call.body));
+  assert.deepEqual(calls, [
+    { ref: "main", inputs: { submission: id }, return_run_details: true },
+    { ref: "main", inputs: { submission: id } },
+  ]);
+  assert.equal(world.db.record(id).state, "checking");
+  assert.equal(world.db.record(id).run_id, null);
+  assert.equal((await (await world.request("GET", `/submissions/${id}`, { session })).json()).run, null);
+  assert.equal(world.db.count("sent:all"), 1);
+});
+
+test("a dispatch refused twice is a failure, tried no third time", async () => {
+  const world = setup();
+  const dispatch = `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`;
+  world.web.on("POST", dispatch, () => jsonResponse(422, { message: "Workflow does not have 'workflow_dispatch' trigger" }));
+  const session = await world.session();
+  const id = await createDraft(world, session);
+  await uploadAll(world, session, id);
+  const response = await world.request("POST", `/submissions/${id}/send`, { session });
+  assert.equal(response.status, 502);
+  assert.equal(world.web.to("POST", dispatch).length, 2);
+  assert.equal(world.db.record(id).state, "draft");
+  assert.equal(world.db.count("sent:all"), 0);
 });
 
 test("a run link for another repository isn't kept", async () => {
