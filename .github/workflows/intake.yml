@@ -166,10 +166,22 @@ jobs:
           VERSION: ${{ steps.apply.outputs.version }}
           LOGIN: ${{ github.event.issue.user.login }}
           SERVER: ${{ github.server_url }}
+          TAKEN: "Another submission with this ID and version is already waiting for review, from another account. Choose an ID of your own, or ask in the Scarlett Discord if this ID is yours."
         run: |
           set -euo pipefail
           case "$KIND" in theme) title="Theme: $ID $VERSION" ;; plugin) title="Plugin: $ID $VERSION" ;; *) exit 1 ;; esac
           folder="${KIND}s/$ID"
+          # Another maker's submission for this ID and version may still be waiting: never write over it.
+          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" != "0" ] \
+              && git fetch --quiet origin "refs/heads/$BRANCH" 2>/dev/null; then
+            theirs="$(git show "FETCH_HEAD:$folder/entry.json" 2>/dev/null | jq -c '[.owners[]? | {github, discord}]' 2>/dev/null || true)"
+            ours="$(jq -c '[.owners[]? | {github, discord}]' "$folder/entry.json")"
+            if [ -n "$theirs" ] && [ "$theirs" != "$ours" ]; then
+              gh issue comment "$ISSUE" --body "$TAKEN"
+              gh issue edit "$ISSUE" --add-label needs-fix || true
+              exit 0
+            fi
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout --quiet -B "$BRANCH"

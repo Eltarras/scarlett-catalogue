@@ -211,7 +211,7 @@ class _Run:
         if kinds == {"discord"}:
             return "upload it on Scarlett's website with the Discord account that sent it first"
         if self.road == "upload":
-            return "send it with the Submit a theme form from the GitHub account that sent it first"
+            return "ask in the Scarlett Discord to have it moved to your Discord account"
         return "use the GitHub account that sent it first"
 
     def check_tags_and_source(self, entry):

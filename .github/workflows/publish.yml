@@ -76,7 +76,7 @@ jobs:
     needs: publish
     if: vars.UPLOAD_SERVICE != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     continue-on-error: true
     permissions:
       id-token: write
@@ -97,6 +97,14 @@ jobs:
           echo "::add-mask::$token"
           printf 'Authorization: Bearer %s\n' "$token" > "$RUNNER_TEMP/service.h"
           unset token
+          # GitHub Pages serves a new index a minute or two after it is committed. Wait for it, so the service
+          # reads the index this run published; after five minutes it is told anyway.
+          index="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}/v1/index.json"
+          for _ in $(seq 1 30); do
+            live="$(curl -sS --proto =https --max-time 20 "$index?fresh=$RANDOM$RANDOM" | jq -r '.commit // empty' 2>/dev/null || true)"
+            [ "$live" = "$GITHUB_SHA" ] && break
+            sleep 10
+          done
           # No body, sent with Content-Length: 0.
           curl -sS --fail --proto =https --max-redirs 0 --max-time 60 -X POST -H @"$RUNNER_TEMP/service.h" \
             --data-binary '' "$SERVICE/published"
