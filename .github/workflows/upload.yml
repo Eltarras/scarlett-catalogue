@@ -296,6 +296,8 @@ jobs:
         if: steps.result.outputs.submit == 'true'
         run: python tools/catalogue.py apply --artifact "$RUNNER_TEMP/out" --repo . --github-output "$GITHUB_OUTPUT"
 
+      # The script pushes with a lease, never a blind force: see the comment there on why there is no concurrency
+      # group. It writes answer.json, or exits with an error and leaves none.
       - name: Open the pull request
         if: steps.result.outputs.submit == 'true'
         env:
@@ -303,65 +305,9 @@ jobs:
           KIND: ${{ steps.apply.outputs.kind }}
           ID: ${{ steps.apply.outputs.id }}
           VERSION: ${{ steps.apply.outputs.version }}
+          BASE_COMMIT: ${{ github.sha }}
           TAKEN: "Another submission with this ID and version is already waiting for review, from another account. Choose an ID of your own, or ask in the Scarlett Discord if this ID is yours."
-        run: |
-          set -euo pipefail
-          case "$KIND" in theme) title="Theme: $ID $VERSION" ;; plugin) title="Plugin: $ID $VERSION" ;; *) exit 1 ;; esac
-          folder="${KIND}s/$ID"
-          report="$RUNNER_TEMP/said/report.clean.md"
-          answer="$RUNNER_TEMP/answer.json"
-          # Another maker's submission for this ID and version may still be waiting: never write over it.
-          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" != "0" ] \
-              && git fetch --quiet origin "refs/heads/$BRANCH" 2>/dev/null; then
-            theirs="$(git show "FETCH_HEAD:$folder/entry.json" 2>/dev/null | jq -c '[.owners[]? | {github, discord}]' 2>/dev/null || true)"
-            ours="$(jq -c '[.owners[]? | {github, discord}]' "$folder/entry.json")"
-            if [ -n "$theirs" ] && [ "$theirs" != "$ours" ]; then
-              jq --arg entry "$ID" --arg version "$VERSION" --arg report "$TAKEN" \
-                '. + {ok: false, check_only: false, entry: $entry, version: $version, pull: null, failed: false, report: $report}' \
-                "$answer.base" > "$answer"
-              exit 0
-            fi
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout --quiet -B "$BRANCH"
-          git add --all -- "$folder"
-          if git diff --cached --quiet; then
-            jq --arg entry "$ID" --arg version "$VERSION" \
-              '. + {ok: false, check_only: false, entry: $entry, version: $version, pull: null, failed: false,
-                    report: "This is the same as what the catalogue already has, so there is nothing to add."}' \
-              "$answer.base" > "$answer"
-            exit 0
-          fi
-          git commit --quiet -m "$title"
-          git push --quiet --force origin "$BRANCH"
-          commit="$(git rev-parse HEAD)"
-
-          body="$RUNNER_TEMP/pr.md"
-          {
-            cat "$report"
-            printf '\n\n'
-            for shot in "$folder"/shots/[1-5].webp; do
-              [ -f "$shot" ] && printf '<img src="https://raw.githubusercontent.com/%s/%s/%s" width="420">\n' "$GH_REPO" "$commit" "$shot"
-            done
-            printf '\nSent through the website.\n'
-          } > "$body"
-
-          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" = "0" ]; then
-            gh pr create --base main --head "$BRANCH" --title "$title" --body-file "$body"
-          else
-            gh pr edit "$BRANCH" --title "$title" --body-file "$body"
-          fi
-          url="$(gh pr view "$BRANCH" --json url --jq .url)"
-          # The Check workflow's run for a pull request opened with this token waits for approval, so the pull request
-          # says here that the checks passed. A failure here doesn't undo the pull request.
-          gh api --silent "repos/$GH_REPO/statuses/$commit" -f state=success -f context="Catalogue checks" \
-            -f description="Passed in the intake run" \
-            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            || echo "::warning::The commit status couldn't be set."
-          jq --arg entry "$ID" --arg version "$VERSION" --arg pull "$url" \
-            '. + {ok: true, check_only: false, entry: $entry, version: $version, pull: $pull, failed: false}' \
-            "$answer.base" > "$answer"
+        run: ./tools/open-pull.sh
 
       - name: Answer the upload service
         if: ${{ !cancelled() && steps.what.outcome == 'success' && steps.what.outputs.mode != 'none' }}
@@ -391,11 +337,15 @@ jobs:
           rm -f "$RUNNER_TEMP/service.h"
           jq -r '"Answered: ok=\(.ok) failed=\(.failed) pull=\(.pull)"' "$answer"
 
-      # The artifact held only files that the pull request now shows. It is deleted whatever happened above.
+      # The artifact held only files that the pull request now shows. It is deleted whatever happened above. Only
+      # artifact IDs pass through the pipe, nothing from it is printed, and the step never fails the job.
       - name: Delete the run's artifact
         if: always()
         run: |
           gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' 2>/dev/null \
             | while read -r id; do
-                [[ "$id" =~ ^[0-9]+$ ]] && gh api --silent -X DELETE "repos/$GH_REPO/actions/artifacts/$id" || true
-              done
+                if [[ "$id" =~ ^[0-9]+$ ]]; then
+                  gh api --silent -X DELETE "repos/$GH_REPO/actions/artifacts/$id" > /dev/null 2>&1 \
+                    || echo "::warning::An artifact of this run couldn't be deleted."
+                fi
+              done || true

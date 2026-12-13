@@ -1,0 +1,191 @@
+"""Properties of .github/workflows/upload.yml that keep uploaded files private and the branch safe.
+
+PyYAML isn't installed where the tests run, so the workflow is read with a small parser for the part of YAML the
+workflows use: block mappings and sequences, plain and quoted scalars, literal blocks and the empty flow mapping.
+"""
+import os
+import re
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+UPLOAD = os.path.join(ROOT, ".github", "workflows", "upload.yml")
+OPEN_PULL = os.path.join(ROOT, "tools", "open-pull.sh")
+KEY = re.compile(r"""^("[^"]*"|'[^']*'|[^\s"'#][^:#]*?):(?:\s+(.*))?$""")
+
+
+def scalar(text):
+    text = text.strip()
+    if text.startswith('"') and text.endswith('"') and len(text) >= 2:
+        return text[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if text.startswith("'") and text.endswith("'") and len(text) >= 2:
+        return text[1:-1].replace("''", "'")
+    if text == "{}":
+        return {}
+    if text == "[]":
+        return []
+    return re.sub(r"\s+#.*$", "", text)
+
+
+def parse_yaml(text):
+    """Parses the workflow subset into dicts, lists and strings. Raises ValueError on anything else."""
+    lines = []
+    for raw in text.splitlines():
+        lines.append([len(raw) - len(raw.lstrip(" ")), raw.strip(), raw])
+
+    def skip(i):
+        while i < len(lines) and (not lines[i][1] or lines[i][1].startswith("#")):
+            i += 1
+        return i
+
+    def block(i, indent):
+        i = skip(i)
+        if i < len(lines) and lines[i][0] == indent and (lines[i][1] == "-" or lines[i][1].startswith("- ")):
+            return sequence(i, indent)
+        return mapping(i, indent)
+
+    def sequence(i, indent):
+        items = []
+        while True:
+            i = skip(i)
+            if i >= len(lines) or lines[i][0] != indent or not lines[i][1].startswith("- "):
+                return items, i
+            # "- key: value" is a mapping indented by two more, starting on this line.
+            rest = lines[i][1][2:]
+            lines[i] = [indent + 2, rest, " " * (indent + 2) + rest]
+            if KEY.match(rest):
+                value, i = mapping(i, indent + 2)
+            else:
+                value, i = scalar(rest), i + 1
+            items.append(value)
+
+    def mapping(i, indent):
+        result = {}
+        while True:
+            i = skip(i)
+            if i >= len(lines) or lines[i][0] < indent:
+                return result, i
+            if lines[i][0] > indent:
+                raise ValueError(f"line {i + 1}: unexpected indent")
+            match = KEY.match(lines[i][1])
+            if not match:
+                return result, i
+            key, rest = scalar(match.group(1)), (match.group(2) or "").strip()
+            if rest in ("|", "|-", "|+", ">", ">-"):
+                i += 1
+                body = []
+                while i < len(lines) and (not lines[i][1] or lines[i][0] > indent):
+                    body.append(lines[i][2])
+                    i += 1
+                while body and not body[-1].strip():
+                    body.pop()
+                depth = min(len(line) - len(line.lstrip(" ")) for line in body if line.strip()) if body else 0
+                result[key] = "\n".join(line[depth:] for line in body) + "\n"
+            elif rest and not rest.startswith("#"):
+                result[key] = scalar(rest)
+                i += 1
+            else:
+                nxt = skip(i + 1)
+                if nxt < len(lines) and lines[nxt][0] > indent:
+                    result[key], i = block(nxt, lines[nxt][0])
+                elif nxt < len(lines) and lines[nxt][0] == indent and lines[nxt][1].startswith("- "):
+                    result[key], i = sequence(nxt, indent)
+                else:
+                    result[key], i = None, i + 1
+
+    value, i = block(0, 0)
+    if skip(i) != len(lines):
+        raise ValueError(f"line {skip(i) + 1} wasn't read")
+    return value
+
+
+def condition(text):
+    """An `if:` with or without ${{ }}."""
+    text = (text or "").strip()
+    match = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", text)
+    return match.group(1) if match else text
+
+
+class ParserTest(unittest.TestCase):
+    def test_reads_the_subset(self):
+        text = ("# a comment\nname: Test\npermissions: {}\njobs:\n  one:\n    permissions:\n      contents: read\n"
+                "    steps:\n      - name: \"First: step\"\n        if: steps.a.outputs.b == 'true'\n"
+                "        env:\n          A: \"\"\n        run: |\n          echo one\n\n          echo two\n"
+                "      - uses: actions/x@abc # v1\n        with:\n          path: out\n")
+        value = parse_yaml(text)
+        self.assertEqual(value["permissions"], {})
+        steps = value["jobs"]["one"]["steps"]
+        self.assertEqual(steps[0]["name"], "First: step")
+        self.assertEqual(steps[0]["if"], "steps.a.outputs.b == 'true'")
+        self.assertEqual(steps[0]["env"], {"A": ""})
+        self.assertEqual(steps[0]["run"], "echo one\n\necho two\n")
+        self.assertEqual(steps[1]["uses"], "actions/x@abc")
+        self.assertEqual(steps[1]["with"], {"path": "out"})
+
+
+class UploadWorkflowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(UPLOAD, encoding="utf-8") as file:
+            cls.text = file.read()
+        cls.workflow = parse_yaml(cls.text)
+        cls.jobs = cls.workflow["jobs"]
+
+    def all_steps(self):
+        return [step for job in self.jobs.values() for step in job["steps"]]
+
+    def test_it_reads_as_expected(self):
+        self.assertEqual(set(self.jobs), {"check", "open"})
+        runs = sum(1 for step in self.all_steps() if "run" in step)
+        self.assertEqual(runs, len(re.findall(r"^\s+run: ", self.text, re.M)))
+
+    def test_permissions(self):
+        self.assertEqual(self.workflow["permissions"], {})
+        self.assertEqual(self.jobs["check"]["permissions"], {"contents": "read", "id-token": "write"})
+
+    def test_no_step_after_the_fetch_can_ask_for_a_token(self):
+        steps = self.jobs["check"]["steps"]
+        fetch = [n for n, step in enumerate(steps) if step.get("id") == "fetch"]
+        self.assertEqual(len(fetch), 1)
+        later = [step for step in steps[fetch[0] + 1:] if "run" in step]
+        self.assertTrue(later)
+        for step in later:
+            env = step.get("env") or {}
+            with self.subTest(step=step.get("name")):
+                self.assertEqual(env.get("ACTIONS_ID_TOKEN_REQUEST_URL"), "")
+                self.assertEqual(env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"), "")
+
+    def test_only_a_submission_to_list_becomes_an_artifact(self):
+        uploads = [step for step in self.all_steps() if str(step.get("uses", "")).startswith("actions/upload-artifact")]
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(condition(uploads[0].get("if")), "steps.said.outputs.submit == 'true'")
+        self.assertEqual(self.text.count("actions/upload-artifact"), 1)
+
+    def test_the_artifact_is_always_deleted(self):
+        last = self.jobs["open"]["steps"][-1]
+        self.assertEqual(condition(last.get("if")), "always()")
+        run = last.get("run", "")
+        self.assertIn("/actions/runs/$GITHUB_RUN_ID/artifacts", run)
+        self.assertIn("-X DELETE", run)
+        self.assertIn("/actions/artifacts/$id", run)
+        self.assertTrue(run.rstrip().endswith("|| true"))
+
+    def test_no_blind_force_push(self):
+        blind = re.compile(r"--force(?!-with-lease)")
+        for step in self.all_steps():
+            with self.subTest(step=step.get("name")):
+                self.assertIsNone(blind.search(step.get("run", "")))
+        with open(OPEN_PULL, encoding="utf-8") as file:
+            script = file.read()
+        self.assertIsNone(blind.search(script))
+        self.assertIn("--force-with-lease=", script)
+
+    def test_the_pull_request_step_runs_the_script_with_the_base_commit(self):
+        steps = [step for step in self.jobs["open"]["steps"] if step.get("name") == "Open the pull request"]
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["run"].strip(), "./tools/open-pull.sh")
+        self.assertEqual(steps[0]["env"]["BASE_COMMIT"], "${{ github.sha }}")
+        self.assertIsNone(self.jobs["open"].get("concurrency"))
+
+
+if __name__ == "__main__":
+    unittest.main()
