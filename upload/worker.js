@@ -1,0 +1,1266 @@
+// Scarlett upload service: a Cloudflare Worker that lets a maker sign in with Discord on Scarlett's website, send a
+// theme and its screenshots, and follow the catalogue's checks. It holds the files for at most a day, starts the
+// catalogue's upload workflow as a GitHub App, hands the files to that workflow only, and keeps the workflow's result.
+//
+// What it never does: it never opens, unpacks or parses an uploaded file (files go straight from the request into KV
+// and straight back out); it never stores the Discord access token (it is revoked at once); it never stores the raw
+// Discord ID anywhere but the submission's own record; it never logs tokens, IDs or secrets; it never redirects
+// anywhere but UPLOAD_PAGE and Discord's sign-in page.
+//
+// One file, no imports, web-standard APIs only, so it can be pasted into Cloudflare's editor as it is and tested with
+// `node --test`. The named export `__test` exists for the tests only.
+
+// ---------------------------------------------------------------------------------------------------------------
+// Constants
+
+const DEFAULTS = {
+  REPOSITORY: "Eltarras/scarlett-catalogue",
+  REPOSITORY_ID: "1495052656",
+  WORKFLOW: "upload.yml",
+  PUBLISH_WORKFLOW: "publish.yml",
+  SITE_ORIGIN: "https://eltarras.github.io",
+  UPLOAD_PAGE: "https://eltarras.github.io/scarlett/themes/upload.html",
+  INDEX_URL: "https://eltarras.github.io/scarlett-catalogue/v1/index.json",
+  DAILY_PER_ACCOUNT: "3",
+  DAILY_TOTAL: "50",
+};
+
+const MiB = 1024 * 1024;
+// The catalogue's caps: tools/cat/fetch.py PACKAGE_CAP, tools/cat/pictures.py SHOT_MAX_SENT, Kind.max_shots.
+const CAPS = { theme: 8 * MiB, shot: 4 * MiB, shots: 5 };
+// The same list as tools/tags.txt. Keep the two in step.
+const TAGS = ["dark", "light", "colorful", "minimal", "blades", "layout", "high-contrast", "retro", "tv"];
+const MAX_TAGS = 4;
+const MAX_SOURCE_LENGTH = 200;
+const MAX_REPORT_LENGTH = 20000;
+const SHOT_TYPES = ["image/png", "image/jpeg"];
+
+const SUBMISSION_ID_RE = /^[0-9a-f]{32}$/;
+// tools/cat/common.py ID_RE, MAX_ID_LENGTH, VERSION_RE, MAX_VERSION_LENGTH.
+const ENTRY_ID_RE = /^[a-z0-9]+(-[a-z0-9]+)*(\.[a-z0-9]+(-[a-z0-9]+)*)+$/;
+const MAX_ENTRY_ID_LENGTH = 64;
+const VERSION_RE = /^[0-9]+(\.[0-9]+){1,3}$/;
+const MAX_VERSION_LENGTH = 40;
+const DISCORD_ID_RE = /^[0-9]{5,20}$/;
+const REPOSITORY_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const WORKFLOW_FILE_RE = /^[A-Za-z0-9_.-]+\.ya?ml$/;
+
+const SESSION_SECONDS = 60 * 60;
+const STATE_SECONDS = 10 * 60;
+const RECORD_SECONDS = 30 * 24 * 60 * 60;
+const BYTES_SECONDS = 24 * 60 * 60;
+const COUNTER_SECONDS = 2 * 24 * 60 * 60;
+const CHECKING_TIMEOUT_SECONDS = 30 * 60;
+const CLOCK_SKEW_SECONDS = 60;
+const JWKS_SECONDS = 60 * 60;
+const JWKS_REFETCH_SECONDS = 60;
+const LIST_LIMIT = 10;
+const PUBLISHED_BATCH = 20;
+const JSON_BODY_CAP = 16 * 1024;
+const RESULT_BODY_CAP = 64 * 1024;
+const INDEX_CAP = 8 * MiB;
+
+const OIDC_ISSUER = "https://token.actions.githubusercontent.com";
+const OIDC_JWKS_URL = OIDC_ISSUER + "/.well-known/jwks";
+const DISCORD_API = "https://discord.com/api/v10";
+const DISCORD_AUTHORIZE = "https://discord.com/oauth2/authorize";
+const GITHUB_API = "https://api.github.com";
+const THEME_PAGE = "https://eltarras.github.io/scarlett/themes/view.html?id=";
+
+const RSA = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+
+// Sentences for makers.
+const SAY = {
+  signedOut: "You're signed out. Sign in with Discord again.",
+  closed: "Uploading here isn't open to everyone yet. It opens soon.",
+  notFound: "There is no submission with that ID on your account.",
+  limitAccount: "You have sent as many themes as one account can today. You can send more tomorrow.",
+  limitTotal: "The catalogue has taken as many themes as it can today. Try again tomorrow.",
+  invalid: "The request wasn't what the upload service expects. Reload the page and try again.",
+  kind: "Only themes can be sent here.",
+  fileName: "The theme file needs a name ending in .scarlett-theme or .zip.",
+  themeTooLarge: "The theme file is larger than 8 MiB. A theme is a few KiB of JSON; zip only the theme's own folder.",
+  shotCount: "Add one to five screenshots.",
+  shotType: "Screenshots must be PNG or JPEG pictures.",
+  shotTooLarge: "Each screenshot can be at most 4 MiB. Send a smaller picture.",
+  tags: "Pick at most four tags from the list.",
+  source: "The source link must start with https:// and be at most 200 characters long.",
+  confirm: "Tick the three confirmations before sending.",
+  length: "The upload had no length. Reload the page and try again.",
+  sizeMismatch: "The file isn't the size the page announced. Reload the page and try again.",
+  piecePresent: "That file was already uploaded for this submission.",
+  noSuchShot: "This submission doesn't have a screenshot with that number.",
+  notDraft: "This submission was already sent.",
+  missing: "A file is missing. Upload the theme and every screenshot, then send it again.",
+  unreachable: "The catalogue couldn't be reached to start the checks. Try sending it again in a few minutes.",
+  method: "That isn't something this address does.",
+  notConfigured: "The upload service isn't set up yet.",
+  unexpected: "Something went wrong on the upload service. Try again in a few minutes.",
+};
+
+// Module memory, kept between requests on the same isolate. Every entry has an expiry.
+const memory = { jwks: null, appKey: null, install: null };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Entry point
+
+export default {
+  async fetch(request, env, ctx) {
+    const c = context(request, env);
+    const path = c.url.pathname;
+
+    if (path === "/login" || path === "/callback") {
+      return guard(c, () => (path === "/login" ? login(c) : callback(c)));
+    }
+    if (path === "/published" || path.startsWith("/intake/")) {
+      return guard(c, () => workflowRoute(c));
+    }
+    if (request.method === "OPTIONS") return preflight(c);
+    return withCors(await guard(c, () => pageRoute(c)), c);
+  },
+};
+
+async function guard(c, handler) {
+  try {
+    return await handler();
+  } catch (error) {
+    if (error instanceof Refusal) return refusalResponse(error);
+    // Only the error's kind is logged: messages can carry values.
+    console.log("upload service: unexpected", error && error.name);
+    return errorJson(500, "unexpected", SAY.unexpected);
+  }
+}
+
+function context(request, env) {
+  return {
+    request,
+    env,
+    url: new URL(request.url),
+    cfg: config(env),
+    // All outgoing HTTP goes through here so the tests can play the other services.
+    fetch: typeof env.__fetch === "function" ? env.__fetch : (input, init) => fetch(input, init),
+    now: typeof env.__now === "function" ? () => env.__now() : () => Date.now(),
+  };
+}
+
+function seconds(c) {
+  return Math.floor(c.now() / 1000);
+}
+
+function config(env) {
+  const text = (name) => (typeof env[name] === "string" && env[name].trim() !== "" ? env[name].trim() : DEFAULTS[name]);
+  const count = (name) => {
+    const value = Number.parseInt(text(name), 10);
+    return Number.isSafeInteger(value) && value >= 0 ? value : Number.parseInt(DEFAULTS[name], 10);
+  };
+  const testers = new Set(
+    (typeof env.TESTERS === "string" ? env.TESTERS : "").split(",").map((s) => s.trim()).filter((s) => DISCORD_ID_RE.test(s)),
+  );
+  const guild = typeof env.DISCORD_GUILD_ID === "string" && DISCORD_ID_RE.test(env.DISCORD_GUILD_ID.trim())
+    ? env.DISCORD_GUILD_ID.trim() : null;
+  const uploadPage = text("UPLOAD_PAGE").split("#")[0];
+  return {
+    open: env.OPEN === "true",
+    testers,
+    guild,
+    repository: text("REPOSITORY"),
+    repositoryId: text("REPOSITORY_ID"),
+    workflow: text("WORKFLOW"),
+    publishWorkflow: text("PUBLISH_WORKFLOW"),
+    siteOrigin: text("SITE_ORIGIN").replace(/\/+$/, ""),
+    uploadPage,
+    indexUrl: text("INDEX_URL"),
+    perAccount: count("DAILY_PER_ACCOUNT"),
+    total: count("DAILY_TOTAL"),
+  };
+}
+
+// A secret the service can't work without. An empty key would make every MAC forgeable, so it is refused.
+function secret(c, name) {
+  const value = c.env[name];
+  if (typeof value !== "string" || value.length < 16) throw new Refusal(500, "not-configured", SAY.notConfigured);
+  return value;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Responses
+
+class Refusal extends Error {
+  constructor(status, code, message) {
+    super(code);
+    this.status = status;
+    this.code = code;
+    this.sentence = message;
+  }
+}
+
+function refusalResponse(error) {
+  return errorJson(error.status, error.code, error.sentence);
+}
+
+function json(status, value, headers = {}) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...headers },
+  });
+}
+
+function errorJson(status, code, message) {
+  return json(status, { error: code, message });
+}
+
+function empty(status) {
+  return new Response(null, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+// Only the configured origin, never the request's own Origin echoed back. No credentials: the session travels in
+// the Authorization header, never in a cookie, so other sites can't ride on it.
+function corsHeaders(c) {
+  return {
+    "Access-Control-Allow-Origin": c.cfg.siteOrigin,
+    "Access-Control-Allow-Headers": "authorization, content-type",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+    "Vary": "Origin",
+  };
+}
+
+function withCors(response, c) {
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(corsHeaders(c))) headers.set(name, value);
+  return new Response(response.body, { status: response.status, headers });
+}
+
+function preflight(c) {
+  const origin = c.request.headers.get("Origin");
+  const method = c.request.headers.get("Access-Control-Request-Method");
+  if (origin !== c.cfg.siteOrigin || !["GET", "POST", "PUT"].includes(method)) {
+    return new Response(null, { status: 403, headers: { "Vary": "Origin" } });
+  }
+  return new Response(null, { status: 204, headers: { ...corsHeaders(c), "Access-Control-Max-Age": "600" } });
+}
+
+function redirect(location, extraHeaders = {}) {
+  return new Response(null, { status: 302, headers: { Location: location, "Cache-Control": "no-store", ...extraHeaders } });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Bytes, base64url, HMAC
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function bytesToBase64url(bytes) {
+  let text = "";
+  for (let i = 0; i < bytes.length; i++) text += String.fromCharCode(bytes[i]);
+  return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64urlToBytes(text) {
+  if (typeof text !== "string" || !/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) return null;
+  const padded = text.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((text.length + 3) % 4);
+  try {
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function base64ToBytes(text) {
+  const binary = atob(text.replace(/\s+/g, ""));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function hex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomHex(byteCount) {
+  return hex(crypto.getRandomValues(new Uint8Array(byteCount)));
+}
+
+async function hmac(key, message) {
+  const cryptoKey = await crypto.subtle.importKey("raw", encoder.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, encoder.encode(message)));
+}
+
+// Constant-time: the time taken depends only on the lengths, never on where the first difference is.
+function constantTimeEqual(a, b) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) return false;
+  let difference = 0;
+  for (let i = 0; i < a.length; i++) difference |= a[i] ^ b[i];
+  return difference === 0;
+}
+
+function parseJsonBytes(bytes) {
+  if (!bytes) return null;
+  try {
+    const value = JSON.parse(decoder.decode(bytes));
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readCappedText(request, cap) {
+  const declared = request.headers.get("Content-Length");
+  if (declared !== null && (!/^[0-9]+$/.test(declared) || Number(declared) > cap)) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > cap) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return decoder.decode(all);
+}
+
+async function readJsonBody(request, cap) {
+  const text = await readCappedText(request, cap);
+  if (text === null) throw new Refusal(413, "too-large", SAY.invalid);
+  try {
+    const value = JSON.parse(text);
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch {
+    // falls through
+  }
+  throw new Refusal(400, "invalid", SAY.invalid);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Session token: base64url(JSON) "." base64url(HMAC-SHA256(SESSION_KEY, first part))
+
+async function makeSession(c, discordId, name) {
+  const body = bytesToBase64url(encoder.encode(JSON.stringify({ v: 1, sub: discordId, name, exp: seconds(c) + SESSION_SECONDS })));
+  return body + "." + bytesToBase64url(await hmac(secret(c, "SESSION_KEY"), body));
+}
+
+async function verifySession(c, token) {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [body, mac] = parts;
+  const given = base64urlToBytes(mac);
+  const expected = await hmac(secret(c, "SESSION_KEY"), body);
+  if (!constantTimeEqual(given, expected)) return null;
+  const claims = parseJsonBytes(base64urlToBytes(body));
+  if (!claims || claims.v !== 1 || typeof claims.sub !== "string" || !DISCORD_ID_RE.test(claims.sub)) return null;
+  if (typeof claims.name !== "string" || !Number.isSafeInteger(claims.exp) || claims.exp <= seconds(c)) return null;
+  return { sub: claims.sub, name: claims.name, exp: claims.exp };
+}
+
+async function requireSession(c) {
+  const match = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.exec(c.request.headers.get("Authorization") || "");
+  const session = match ? await verifySession(c, match[1]) : null;
+  if (!session) throw new Refusal(401, "signed-out", SAY.signedOut);
+  return session;
+}
+
+async function ownerHash(c, discordId) {
+  return hex(await hmac(secret(c, "OWNER_KEY"), "discord:" + discordId));
+}
+
+function isAllowed(c, discordId) {
+  return c.cfg.open || c.cfg.testers.has(discordId);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sign-in with Discord
+
+function callbackUrl(c) {
+  return c.url.origin + "/callback";
+}
+
+function stateCookie(value, maxAge) {
+  return `state=${value}; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax; Path=/callback`;
+}
+
+async function login(c) {
+  if (c.request.method !== "GET") throw new Refusal(405, "method", SAY.method);
+  const clientId = c.env.DISCORD_CLIENT_ID;
+  if (typeof clientId !== "string" || !DISCORD_ID_RE.test(clientId)) throw new Refusal(500, "not-configured", SAY.notConfigured);
+  const state = randomHex(16);
+  const scope = c.cfg.guild ? "identify guilds.members.read" : "identify";
+  const target = new URL(DISCORD_AUTHORIZE);
+  target.searchParams.set("response_type", "code");
+  target.searchParams.set("client_id", clientId);
+  target.searchParams.set("scope", scope);
+  target.searchParams.set("redirect_uri", callbackUrl(c));
+  target.searchParams.set("state", state);
+  return redirect(target.toString(), { "Set-Cookie": stateCookie(state, STATE_SECONDS) });
+}
+
+function readCookie(request, name) {
+  for (const part of (request.headers.get("Cookie") || "").split(";")) {
+    const index = part.indexOf("=");
+    if (index > 0 && part.slice(0, index).trim() === name) return part.slice(index + 1).trim();
+  }
+  return null;
+}
+
+async function callback(c) {
+  if (c.request.method !== "GET") throw new Refusal(405, "method", SAY.method);
+  // The only place the service redirects to, with only fixed words or our own token in the fragment.
+  const back = (fragment) => redirect(c.cfg.uploadPage + "#" + fragment, { "Set-Cookie": stateCookie("", 0) });
+  const params = c.url.searchParams;
+  if (params.has("error")) return back("error=denied");
+
+  // The state must match the cookie set by /login in this browser, so a sign-in can't be started by another site.
+  const cookieState = readCookie(c.request, "state");
+  const state = params.get("state");
+  const code = params.get("code");
+  if (!cookieState || !state || !/^[0-9a-f]{32}$/.test(cookieState)
+      || !constantTimeEqual(encoder.encode(state), encoder.encode(cookieState)) || !code || code.length > 200) {
+    return back("error=failed");
+  }
+
+  const accessToken = await discordExchange(c, code);
+  if (!accessToken) return back("error=failed");
+  try {
+    const user = await discordGet(c, "/users/@me", accessToken);
+    if (!user || user.status !== 200) return back("error=failed");
+    const me = await user.json().catch(() => null);
+    if (!me || typeof me.id !== "string" || !DISCORD_ID_RE.test(me.id)) return back("error=failed");
+    if (c.cfg.guild) {
+      const member = await discordGet(c, `/users/@me/guilds/${c.cfg.guild}/member`, accessToken);
+      if (!member) return back("error=failed");
+      if (member.status !== 200) return back("error=not-member");
+    }
+    const name = displayName(me);
+    return back("session=" + (await makeSession(c, me.id, name)));
+  } finally {
+    // The access token is never kept: it is revoked as soon as the account is known.
+    await discordRevoke(c, accessToken);
+  }
+}
+
+function displayName(me) {
+  const raw = typeof me.global_name === "string" && me.global_name.trim() ? me.global_name : me.username;
+  const name = (typeof raw === "string" ? raw : "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").trim();
+  return Array.from(name).slice(0, 64).join("") || "Discord user";
+}
+
+async function discordExchange(c, code) {
+  const form = new URLSearchParams({
+    client_id: c.env.DISCORD_CLIENT_ID,
+    client_secret: secret(c, "DISCORD_CLIENT_SECRET"),
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: callbackUrl(c),
+  });
+  try {
+    const response = await c.fetch(DISCORD_API + "/oauth2/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    });
+    if (response.status !== 200) return null;
+    const value = await response.json();
+    return typeof value.access_token === "string" && value.access_token ? value.access_token : null;
+  } catch {
+    return null;
+  }
+}
+
+async function discordGet(c, path, accessToken) {
+  try {
+    return await c.fetch(DISCORD_API + path, { headers: { Authorization: "Bearer " + accessToken } });
+  } catch {
+    return null;
+  }
+}
+
+async function discordRevoke(c, accessToken) {
+  try {
+    await c.fetch(DISCORD_API + "/oauth2/token/revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: c.env.DISCORD_CLIENT_ID,
+        client_secret: secret(c, "DISCORD_CLIENT_SECRET"),
+        token: accessToken,
+        token_type_hint: "access_token",
+      }).toString(),
+    });
+  } catch {
+    // The token expires on its own within a week; a failed revoke doesn't stop the sign-in.
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Page-facing routes
+
+async function pageRoute(c) {
+  const method = c.request.method;
+  const parts = c.url.pathname.split("/").slice(1);
+
+  if (c.url.pathname === "/config") return method === "GET" ? configAnswer(c) : notAllowed();
+  if (c.url.pathname === "/me") return method === "GET" ? me(c) : notAllowed();
+  if (c.url.pathname === "/submissions") {
+    if (method === "GET") return listSubmissions(c);
+    if (method === "POST") return createSubmission(c);
+    return notAllowed();
+  }
+  if (parts[0] === "submissions" && SUBMISSION_ID_RE.test(parts[1] || "")) {
+    const id = parts[1];
+    if (parts.length === 2) return method === "GET" ? readSubmission(c, id) : notAllowed();
+    if (parts.length === 3 && parts[2] === "theme") return method === "PUT" ? putPiece(c, id, "theme", 0) : notAllowed();
+    if (parts.length === 3 && parts[2] === "send") return method === "POST" ? send(c, id) : notAllowed();
+    if (parts.length === 4 && parts[2] === "shots" && /^[1-9]$/.test(parts[3])) {
+      return method === "PUT" ? putPiece(c, id, "shot", Number(parts[3])) : notAllowed();
+    }
+  }
+  return errorJson(404, "not-found", SAY.method);
+}
+
+function notAllowed() {
+  return errorJson(405, "method", SAY.method);
+}
+
+function configAnswer(c) {
+  return json(200, {
+    open: c.cfg.open,
+    membership: c.cfg.guild !== null,
+    limits: { account: c.cfg.perAccount, total: c.cfg.total },
+    caps: { theme: CAPS.theme, shot: CAPS.shot, shots: CAPS.shots },
+  });
+}
+
+async function me(c) {
+  const session = await requireSession(c);
+  const owner = await ownerHash(c, session.sub);
+  const counts = await readCounts(c, owner);
+  const left = Math.max(0, Math.min(c.cfg.perAccount - counts.account, c.cfg.total - counts.total));
+  return json(200, { name: session.name, left, allowed: isAllowed(c, session.sub) });
+}
+
+// --- Daily limits.
+// KV is eventually consistent and has no atomic increment, so these counts are approximate: two requests at the same
+// moment, or at different Cloudflare locations, can both read the same count. The limits are a brake, not a wall.
+
+function utcDay(c) {
+  return new Date(c.now()).toISOString().slice(0, 10);
+}
+
+async function readCounts(c, owner) {
+  const day = utcDay(c);
+  const [total, account] = await Promise.all([c.env.STORE.get(`day/${day}/all`), c.env.STORE.get(`day/${day}/${owner}`)]);
+  return { day, total: toCount(total), account: toCount(account) };
+}
+
+function toCount(value) {
+  const number = Number.parseInt(value || "0", 10);
+  return Number.isSafeInteger(number) && number > 0 ? number : 0;
+}
+
+// --- Creating a submission
+
+function validateSubmission(body) {
+  if (body.kind !== "theme") throw new Refusal(400, "invalid", SAY.kind);
+
+  const file = body.file;
+  if (!file || typeof file !== "object" || typeof file.name !== "string" || !isSize(file.size)) {
+    throw new Refusal(400, "invalid", SAY.invalid);
+  }
+  if (file.name.length > 128 || /[\u0000-\u001f\u007f/\\]/.test(file.name)) throw new Refusal(400, "invalid", SAY.fileName);
+  if (!/^[^.].*\.(scarlett-theme|zip)$/i.test(file.name)) throw new Refusal(415, "wrong-type", SAY.fileName);
+  if (file.size > CAPS.theme) throw new Refusal(413, "too-large", SAY.themeTooLarge);
+
+  const shots = body.shots;
+  if (!Array.isArray(shots) || shots.length < 1 || shots.length > CAPS.shots) throw new Refusal(400, "invalid", SAY.shotCount);
+  for (const shot of shots) {
+    if (!shot || typeof shot !== "object" || !isSize(shot.size)) throw new Refusal(400, "invalid", SAY.invalid);
+    if (!SHOT_TYPES.includes(shot.type)) throw new Refusal(415, "wrong-type", SAY.shotType);
+    if (shot.size > CAPS.shot) throw new Refusal(413, "too-large", SAY.shotTooLarge);
+  }
+
+  const tags = body.tags === undefined ? [] : body.tags;
+  if (!Array.isArray(tags) || tags.length > MAX_TAGS || new Set(tags).size !== tags.length
+      || !tags.every((tag) => typeof tag === "string" && TAGS.includes(tag))) {
+    throw new Refusal(400, "invalid", SAY.tags);
+  }
+
+  const source = body.source === undefined || body.source === null ? "" : body.source;
+  if (typeof source !== "string" || !validSource(source)) throw new Refusal(400, "invalid", SAY.source);
+
+  const checkOnly = body.check_only === undefined ? false : body.check_only;
+  if (typeof checkOnly !== "boolean") throw new Refusal(400, "invalid", SAY.invalid);
+  const confirm = body.confirm && typeof body.confirm === "object" ? body.confirm : {};
+  const confirmed = confirm.own === true && confirm.names === true && confirm.rules === true;
+  if (!checkOnly && !confirmed) throw new Refusal(400, "invalid", SAY.confirm);
+
+  // Only the validated fields are kept; anything else in the body is dropped.
+  return {
+    kind: "theme",
+    file: { name: file.name, size: file.size },
+    shots: shots.map((shot) => ({ type: shot.type, size: shot.size })),
+    tags: [...tags],
+    source,
+    check_only: checkOnly,
+    confirm: { own: confirm.own === true, names: confirm.names === true, rules: confirm.rules === true },
+  };
+}
+
+function isSize(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function validSource(source) {
+  if (source === "") return true;
+  if (source.length > MAX_SOURCE_LENGTH || !source.startsWith("https://") || /[\s\u0000-\u001f\u007f<>"`]/.test(source)) {
+    return false;
+  }
+  try {
+    return new URL(source).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+async function createSubmission(c) {
+  const session = await requireSession(c);
+  if (!isAllowed(c, session.sub)) throw new Refusal(403, "closed", SAY.closed);
+  const submission = validateSubmission(await readJsonBody(c.request, JSON_BODY_CAP));
+
+  const owner = await ownerHash(c, session.sub);
+  const counts = await readCounts(c, owner);
+  if (counts.account >= c.cfg.perAccount) throw new Refusal(429, "limit", SAY.limitAccount);
+  if (counts.total >= c.cfg.total) throw new Refusal(429, "limit", SAY.limitTotal);
+
+  const now = seconds(c);
+  const id = randomHex(16);
+  const record = {
+    v: 1,
+    id,
+    owner,
+    discord: session.sub,
+    name: session.name,
+    ...submission,
+    state: "draft",
+    entry: null,
+    version: null,
+    report: null,
+    pull: null,
+    run: null,
+    created: now,
+    sent: null,
+    updated: now,
+  };
+  const store = c.env.STORE;
+  // Four writes: two counters, the record and the account's list key. The files add one each, sending one more.
+  await Promise.all([
+    store.put(`day/${counts.day}/all`, String(counts.total + 1), { expirationTtl: COUNTER_SECONDS }),
+    store.put(`day/${counts.day}/${owner}`, String(counts.account + 1), { expirationTtl: COUNTER_SECONDS }),
+    putRecord(c, record),
+    store.put(`own/${owner}/${invertedTime(c)}-${id}`, "", { expiration: record.created + RECORD_SECONDS }),
+  ]);
+  return json(201, { id });
+}
+
+function invertedTime(c) {
+  return String(9999999999999 - c.now()).padStart(13, "0");
+}
+
+// The record always expires 30 days after it was created, however often it is written.
+function putRecord(c, record) {
+  return c.env.STORE.put(`sub/${record.id}`, JSON.stringify(record), { expiration: record.created + RECORD_SECONDS });
+}
+
+async function getRecord(c, id) {
+  if (!SUBMISSION_ID_RE.test(id)) return null;
+  const text = await c.env.STORE.get(`sub/${id}`);
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+// Someone else's submission answers exactly as a missing one, so IDs can't be probed.
+async function ownRecord(c, session, id) {
+  const record = await getRecord(c, id);
+  const owner = await ownerHash(c, session.sub);
+  if (!record || typeof record.owner !== "string"
+      || !constantTimeEqual(encoder.encode(record.owner), encoder.encode(owner))) {
+    throw new Refusal(404, "not-found", SAY.notFound);
+  }
+  return record;
+}
+
+// --- Uploading the files
+
+function pieceKey(id, piece, number) {
+  return piece === "theme" ? `sub/${id}/theme` : `sub/${id}/shot/${number}`;
+}
+
+async function putPiece(c, id, piece, number) {
+  const session = await requireSession(c);
+  const record = await ownRecord(c, session, id);
+  if (record.state !== "draft") throw new Refusal(409, "already-sent", SAY.notDraft);
+
+  let declared;
+  let type;
+  if (piece === "theme") {
+    declared = record.file.size;
+    type = "application/octet-stream";
+  } else {
+    const shot = record.shots[number - 1];
+    if (!shot) throw new Refusal(404, "not-found", SAY.noSuchShot);
+    declared = shot.size;
+    type = shot.type;
+    const sent = (c.request.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+    if (sent !== type) throw new Refusal(415, "wrong-type", SAY.shotType);
+  }
+
+  // The size is checked from the header alone; the body is never read here. The runtime holds the body to its
+  // Content-Length, so a request can't carry more than it announced.
+  const length = c.request.headers.get("Content-Length");
+  if (length === null || !/^[0-9]{1,10}$/.test(length) || !c.request.body) throw new Refusal(400, "invalid", SAY.length);
+  const size = Number(length);
+  if (size > (piece === "theme" ? CAPS.theme : CAPS.shot)) {
+    throw new Refusal(413, "too-large", piece === "theme" ? SAY.themeTooLarge : SAY.shotTooLarge);
+  }
+  if (size !== declared) throw new Refusal(400, "invalid", SAY.sizeMismatch);
+
+  // Each piece is written once: this keeps the writes per submission bounded.
+  const key = pieceKey(id, piece, number);
+  const existing = await c.env.STORE.getWithMetadata(key, { type: "stream" });
+  if (existing && existing.value !== null) {
+    await cancelStream(existing.value);
+    throw new Refusal(409, "already-sent", SAY.piecePresent);
+  }
+  await c.env.STORE.put(key, c.request.body, { expirationTtl: BYTES_SECONDS, metadata: { type, size } });
+  return empty(204);
+}
+
+async function cancelStream(value) {
+  if (value && typeof value.cancel === "function") {
+    try {
+      await value.cancel();
+    } catch {
+      // nothing to do
+    }
+  }
+}
+
+// --- Sending
+
+async function send(c, id) {
+  const session = await requireSession(c);
+  const record = await ownRecord(c, session, id);
+  if (record.state !== "draft") throw new Refusal(409, "already-sent", SAY.notDraft);
+
+  // Every piece must be there with the announced size. Reads are cheap on KV; nothing is read into memory.
+  const wanted = [{ key: pieceKey(id, "theme"), size: record.file.size }];
+  record.shots.forEach((shot, index) => wanted.push({ key: pieceKey(id, "shot", index + 1), size: shot.size }));
+  for (const piece of wanted) {
+    const found = await c.env.STORE.getWithMetadata(piece.key, { type: "stream" });
+    const present = found && found.value !== null && found.metadata && found.metadata.size === piece.size;
+    if (found) await cancelStream(found.value);
+    if (!present) throw new Refusal(409, "missing", SAY.missing);
+  }
+
+  // The record is written only after the workflow started, so a GitHub error leaves it a draft that can be sent again.
+  let run;
+  try {
+    run = await startWorkflow(c, id);
+  } catch (error) {
+    if (error instanceof Refusal) throw error;
+    console.log("upload service: starting the workflow failed", error && error.name);
+    throw new Refusal(502, "unavailable", SAY.unreachable);
+  }
+  const now = seconds(c);
+  Object.assign(record, { state: "checking", sent: now, updated: now, run });
+  await putRecord(c, record);
+  return json(202, { id, state: "checking" });
+}
+
+// --- Reading
+
+function statusOf(c, record) {
+  let state = record.state;
+  // A run that never reported back reads as failed: the checks couldn't finish.
+  if (state === "checking" && Number.isSafeInteger(record.sent) && seconds(c) - record.sent > CHECKING_TIMEOUT_SECONDS) {
+    state = "failed";
+  }
+  return {
+    id: record.id,
+    state,
+    check_only: record.check_only === true,
+    entry: record.entry ?? null,
+    version: record.version ?? null,
+    report: record.report ?? null,
+    pull: record.pull ?? null,
+    run: record.run ?? null,
+    updated: record.updated,
+  };
+}
+
+async function readSubmission(c, id) {
+  const session = await requireSession(c);
+  return json(200, statusOf(c, await ownRecord(c, session, id)));
+}
+
+async function listSubmissions(c) {
+  const session = await requireSession(c);
+  const owner = await ownerHash(c, session.sub);
+  const listed = await c.env.STORE.list({ prefix: `own/${owner}/`, limit: LIST_LIMIT });
+  const ids = listed.keys.map((key) => key.name.slice(key.name.lastIndexOf("-") + 1)).filter((id) => SUBMISSION_ID_RE.test(id));
+  const records = await Promise.all(ids.map((id) => getRecord(c, id)));
+  const submissions = records.filter((record) => record && record.owner === owner).map((record) => statusOf(c, record));
+  return json(200, { submissions });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Starting the workflow as the GitHub App
+
+async function githubCall(c, method, path, bearer, body) {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    Authorization: "Bearer " + bearer,
+    "User-Agent": "scarlett-upload",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  return c.fetch(GITHUB_API + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+}
+
+function checkRepositorySettings(c) {
+  if (!REPOSITORY_RE.test(c.cfg.repository) || !WORKFLOW_FILE_RE.test(c.cfg.workflow)) {
+    throw new Refusal(500, "not-configured", SAY.notConfigured);
+  }
+}
+
+async function startWorkflow(c, id) {
+  checkRepositorySettings(c);
+  const repo = c.cfg.repository;
+  const token = await installationToken(c);
+  const response = await githubCall(c, "POST", `/repos/${repo}/actions/workflows/${c.cfg.workflow}/dispatches`, token,
+    { ref: "main", inputs: { submission: id } });
+  if (response.status === 204) return null;
+  if (response.status === 200) {
+    const value = await response.json().catch(() => null);
+    const prefix = `https://github.com/${repo}/actions/runs/`;
+    const url = value && typeof value.html_url === "string" ? value.html_url : null;
+    // Only a run page of this repository is kept, so the status view never shows another link.
+    return url && url.startsWith(prefix) && /^[0-9]+(\/attempts\/[0-9]+)?$/.test(url.slice(prefix.length)) ? url : null;
+  }
+  if (response.status === 401) memory.install = null;
+  throw new Error("dispatch " + response.status);
+}
+
+// The installation token lives about an hour; it is kept in memory and refreshed five minutes before it ends.
+async function installationToken(c) {
+  const clientId = c.env.GITHUB_APP_CLIENT_ID;
+  if (typeof clientId !== "string" || !/^[A-Za-z0-9.]+$/.test(clientId)) throw new Refusal(500, "not-configured", SAY.notConfigured);
+  const cacheKey = clientId + "|" + c.cfg.repository;
+  const cached = memory.install;
+  if (cached && cached.key === cacheKey && cached.until > c.now() + 5 * 60 * 1000) return cached.token;
+
+  const jwt = await appJwt(c, clientId);
+  const installation = await githubCall(c, "GET", `/repos/${c.cfg.repository}/installation`, jwt);
+  if (installation.status !== 200) throw new Error("installation " + installation.status);
+  const found = await installation.json();
+  if (!found || !Number.isSafeInteger(found.id)) throw new Error("installation id");
+
+  const issued = await githubCall(c, "POST", `/app/installations/${found.id}/access_tokens`, jwt, { permissions: { actions: "write" } });
+  if (issued.status !== 201) throw new Error("access token " + issued.status);
+  const value = await issued.json();
+  const until = Date.parse(value && value.expires_at);
+  if (!value || typeof value.token !== "string" || !value.token || !Number.isFinite(until)) throw new Error("access token");
+  memory.install = { key: cacheKey, token: value.token, until };
+  return value.token;
+}
+
+async function appJwt(c, clientId) {
+  const now = seconds(c);
+  const header = bytesToBase64url(encoder.encode(JSON.stringify({ alg: "RS256", typ: "JWT" })));
+  const payload = bytesToBase64url(encoder.encode(JSON.stringify({ iat: now - 60, exp: now + 9 * 60, iss: clientId })));
+  const key = await appKey(c);
+  const signature = new Uint8Array(await crypto.subtle.sign(RSA, key, encoder.encode(header + "." + payload)));
+  return `${header}.${payload}.${bytesToBase64url(signature)}`;
+}
+
+async function appKey(c) {
+  const pem = c.env.GITHUB_APP_PRIVATE_KEY;
+  if (typeof pem !== "string" || !pem) throw new Refusal(500, "not-configured", SAY.notConfigured);
+  if (memory.appKey && memory.appKey.pem === pem) return memory.appKey.key;
+  const key = await importPrivateKeyPem(pem);
+  memory.appKey = { pem, key };
+  return key;
+}
+
+// GitHub downloads the App key as PKCS#1 ("RSA PRIVATE KEY"); Web Crypto takes only PKCS#8 ("PRIVATE KEY").
+async function importPrivateKeyPem(pem) {
+  // A key pasted with literal "\n" sequences in place of line breaks is accepted too.
+  const text = pem.replace(/\\n/g, "\n");
+  const match = /-----BEGIN (RSA )?PRIVATE KEY-----([A-Za-z0-9+/=\s]+)-----END (RSA )?PRIVATE KEY-----/.exec(text);
+  if (!match || (match[1] || "") !== (match[3] || "")) throw new Error("not a PEM private key");
+  const der = base64ToBytes(match[2]);
+  const pkcs8 = match[1] ? pkcs1ToPkcs8(der) : der;
+  return crypto.subtle.importKey("pkcs8", pkcs8, RSA, false, ["sign"]);
+}
+
+// PrivateKeyInfo ::= SEQUENCE { version INTEGER 0, algorithm SEQUENCE { rsaEncryption OID, NULL }, key OCTET STRING }
+function pkcs1ToPkcs8(pkcs1) {
+  const version = Uint8Array.of(0x02, 0x01, 0x00);
+  const algorithm = Uint8Array.of(0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00);
+  return derElement(0x30, concatBytes(version, algorithm, derElement(0x04, pkcs1)));
+}
+
+function derElement(tag, content) {
+  const length = content.length;
+  let lengthBytes;
+  if (length < 0x80) lengthBytes = Uint8Array.of(length);
+  else if (length < 0x100) lengthBytes = Uint8Array.of(0x81, length);
+  else if (length < 0x10000) lengthBytes = Uint8Array.of(0x82, length >> 8, length & 0xff);
+  else lengthBytes = Uint8Array.of(0x83, length >> 16, (length >> 8) & 0xff, length & 0xff);
+  return concatBytes(Uint8Array.of(tag), lengthBytes, content);
+}
+
+function concatBytes(...arrays) {
+  const all = new Uint8Array(arrays.reduce((sum, array) => sum + array.length, 0));
+  let offset = 0;
+  for (const array of arrays) {
+    all.set(array, offset);
+    offset += array.length;
+  }
+  return all;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Workflow-facing routes: proof is a GitHub Actions OIDC token
+
+async function workflowRoute(c) {
+  const method = c.request.method;
+  const path = c.url.pathname;
+  if (path === "/published") {
+    if (method !== "POST") return notAllowed();
+    await requireWorkflow(c, c.cfg.publishWorkflow);
+    return published(c);
+  }
+  const parts = path.split("/").slice(1);
+  const id = parts[1] || "";
+  const shape = parts.length === 2 ? "record"
+    : parts.length === 3 && parts[2] === "theme" ? "theme"
+      : parts.length === 3 && parts[2] === "result" ? "result"
+        : parts.length === 4 && parts[2] === "shots" && /^[1-9]$/.test(parts[3]) ? "shot" : null;
+  if (!SUBMISSION_ID_RE.test(id) || !shape) return errorJson(404, "not-found", SAY.notFound);
+  if ((shape === "result") !== (method === "POST") || (method !== "GET" && method !== "POST")) return notAllowed();
+
+  // The token is checked before anything about the submission is looked up or said.
+  await requireWorkflow(c, c.cfg.workflow);
+  const record = await getRecord(c, id);
+  // Only a submission that was sent and hasn't had its result is handed out. The stored state counts here, not the
+  // 30-minute reading, so a slow run can still deliver its result.
+  if (!record || record.state !== "checking") return errorJson(404, "not-found", SAY.notFound);
+
+  if (shape === "record") return intakeRecord(record);
+  if (shape === "theme") return intakeBytes(c, pieceKey(id, "theme"));
+  if (shape === "shot") {
+    const number = Number(parts[3]);
+    if (number > record.shots.length) return errorJson(404, "not-found", SAY.notFound);
+    return intakeBytes(c, pieceKey(id, "shot", number));
+  }
+  return result(c, record);
+}
+
+function unauthorized() {
+  return new Refusal(401, "unauthorized", "A valid GitHub Actions token is needed.");
+}
+
+async function requireWorkflow(c, workflowFile) {
+  checkRepositorySettings(c);
+  if (!WORKFLOW_FILE_RE.test(workflowFile)) throw new Refusal(500, "not-configured", SAY.notConfigured);
+  const match = /^Bearer ([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(c.request.headers.get("Authorization") || "");
+  if (!match) throw unauthorized();
+  const [, headerPart, payloadPart, signaturePart] = match;
+
+  // Only RS256 is accepted: "none", HMAC and every other algorithm are refused before any key is touched.
+  const header = parseJsonBytes(base64urlToBytes(headerPart));
+  if (!header || header.alg !== "RS256" || typeof header.kid !== "string" || header.kid.length > 200) throw unauthorized();
+  const key = await oidcKey(c, header.kid);
+  const signature = base64urlToBytes(signaturePart);
+  if (!key || !signature) throw unauthorized();
+  const valid = await crypto.subtle.verify(RSA, key, signature, encoder.encode(headerPart + "." + payloadPart));
+  if (!valid) throw unauthorized();
+
+  const claims = parseJsonBytes(base64urlToBytes(payloadPart));
+  const now = seconds(c);
+  const audience = c.url.origin;
+  const audienceOk = claims && (claims.aud === audience || (Array.isArray(claims.aud) && claims.aud.includes(audience)));
+  const expectedWorkflow = `${c.cfg.repository}/.github/workflows/${workflowFile}@refs/heads/main`;
+  if (!claims
+      || claims.iss !== OIDC_ISSUER
+      || !audienceOk
+      || typeof claims.exp !== "number" || claims.exp + CLOCK_SKEW_SECONDS <= now
+      || (claims.nbf !== undefined && (typeof claims.nbf !== "number" || claims.nbf - CLOCK_SKEW_SECONDS > now))
+      || String(claims.repository_id) !== c.cfg.repositoryId
+      || claims.ref !== "refs/heads/main"
+      // Exactly this workflow file on main: a longer value (another file name starting the same way) is refused.
+      || claims.workflow_ref !== expectedWorkflow) {
+    throw unauthorized();
+  }
+  return claims;
+}
+
+// GitHub's signing keys, kept in memory for an hour. An unknown key ID refetches them, at most once a minute.
+async function oidcKey(c, kid) {
+  const now = c.now();
+  const cached = memory.jwks;
+  if (cached && cached.until > now && cached.keys.has(kid)) return cached.keys.get(kid);
+  if (cached && cached.until > now && now - cached.fetched < JWKS_REFETCH_SECONDS * 1000) return null;
+
+  let body;
+  try {
+    const response = await c.fetch(OIDC_JWKS_URL, { headers: { Accept: "application/json" } });
+    if (response.status !== 200) throw new Error("jwks " + response.status);
+    body = await response.json();
+  } catch {
+    throw new Refusal(502, "unavailable", "GitHub's signing keys couldn't be read.");
+  }
+  const keys = new Map();
+  for (const jwk of Array.isArray(body && body.keys) ? body.keys : []) {
+    if (!jwk || jwk.kty !== "RSA" || typeof jwk.kid !== "string" || typeof jwk.n !== "string" || typeof jwk.e !== "string") continue;
+    if (jwk.alg !== undefined && jwk.alg !== "RS256") continue;
+    try {
+      keys.set(jwk.kid, await crypto.subtle.importKey("jwk", { kty: "RSA", n: jwk.n, e: jwk.e }, RSA, false, ["verify"]));
+    } catch {
+      // A key that can't be imported is skipped.
+    }
+  }
+  memory.jwks = { keys, until: now + JWKS_SECONDS * 1000, fetched: now };
+  return keys.get(kid) || null;
+}
+
+function intakeRecord(record) {
+  return json(200, {
+    id: record.id,
+    kind: record.kind,
+    owner: { discord: record.owner },
+    tags: record.tags,
+    source: record.source,
+    check_only: record.check_only,
+    theme: { name: record.file.name, size: record.file.size },
+    shots: record.shots,
+  });
+}
+
+// The bytes go from KV to the response as a stream; they are never read here.
+async function intakeBytes(c, key) {
+  const found = await c.env.STORE.getWithMetadata(key, { type: "stream" });
+  if (!found || found.value === null || !found.metadata || !Number.isSafeInteger(found.metadata.size)) {
+    if (found) await cancelStream(found.value);
+    return errorJson(404, "not-found", SAY.notFound);
+  }
+  const size = found.metadata.size;
+  let body = found.value;
+  // On Cloudflare a FixedLengthStream makes the runtime send Content-Length instead of a chunked body.
+  if (typeof FixedLengthStream === "function") {
+    const fixed = new FixedLengthStream(size);
+    body.pipeTo(fixed.writable).catch(() => {});
+    body = fixed.readable;
+  }
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": found.metadata.type === "image/png" || found.metadata.type === "image/jpeg"
+        ? found.metadata.type : "application/octet-stream",
+      "Content-Length": String(size),
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+// --- The workflow's result
+
+function validateResult(c, body) {
+  const nullable = (value, test) => value === null || value === undefined || test(value);
+  const ok = body.ok;
+  const failed = body.failed === undefined ? false : body.failed;
+  if (typeof ok !== "boolean" || typeof failed !== "boolean") return null;
+  if (body.check_only !== undefined && typeof body.check_only !== "boolean") return null;
+  if (!nullable(body.entry, (v) => typeof v === "string" && v.length <= MAX_ENTRY_ID_LENGTH && ENTRY_ID_RE.test(v))) return null;
+  if (!nullable(body.version, (v) => typeof v === "string" && v.length <= MAX_VERSION_LENGTH && VERSION_RE.test(v))) return null;
+  if (!nullable(body.report, (v) => typeof v === "string" && v.length <= MAX_REPORT_LENGTH)) return null;
+  const pullPrefix = `https://github.com/${c.cfg.repository}/pull/`;
+  if (!nullable(body.pull, (v) => typeof v === "string" && v.startsWith(pullPrefix) && /^[0-9]{1,9}$/.test(v.slice(pullPrefix.length)))) {
+    return null;
+  }
+  if (!nullable(body.name, (v) => typeof v === "string" && v.length <= 200)) return null;
+  return {
+    ok,
+    failed,
+    entry: body.entry ?? null,
+    version: body.version ?? null,
+    report: body.report ?? null,
+    pull: body.pull ?? null,
+    name: body.name ?? null,
+  };
+}
+
+async function result(c, record) {
+  const body = validateResult(c, await readJsonBody(c.request, RESULT_BODY_CAP));
+  if (!body) return errorJson(400, "invalid", SAY.invalid);
+
+  // The maker's own choice decides whether this was a check-only run, not the workflow's word.
+  let state;
+  if (body.failed) state = "failed";
+  else if (!body.ok) state = "problems";
+  else if (record.check_only) state = "passed";
+  else if (body.pull && body.entry && body.version) state = "review";
+  else return errorJson(400, "invalid", "An accepted submission needs its entry, version and pull request.");
+
+  const now = seconds(c);
+  Object.assign(record, {
+    state,
+    entry: body.entry,
+    version: body.version,
+    report: body.report,
+    pull: state === "review" ? body.pull : null,
+    updated: now,
+  });
+  const store = c.env.STORE;
+  const writes = [putRecord(c, record), store.delete(pieceKey(record.id, "theme"))];
+  record.shots.forEach((_, index) => writes.push(store.delete(pieceKey(record.id, "shot", index + 1))));
+  if (state === "review") {
+    writes.push(store.put(`wait/${body.entry}/${body.version}`, record.id,
+      { expirationTtl: RECORD_SECONDS, metadata: { id: record.id } }));
+  }
+  await Promise.all(writes);
+
+  if (state === "review") {
+    const title = inert(body.name || body.entry);
+    await postDiscord(c, record.discord, `<@${record.discord}> sent **${title}** ${body.version} for review: ${body.pull}`);
+  }
+  return empty(204);
+}
+
+// --- After a merge: mark what the published index now lists
+
+async function published(c) {
+  const listed = await readIndex(c);
+  if (!listed) return errorJson(502, "unavailable", "The published index couldn't be read.");
+
+  const store = c.env.STORE;
+  const matches = [];
+  let cursor;
+  for (let page = 0; page < 5 && matches.length < PUBLISHED_BATCH; page++) {
+    const result = await store.list({ prefix: "wait/", cursor });
+    for (const key of result.keys) {
+      const [, entry, version] = key.name.split("/");
+      if (listed.has(entry + "@" + version)) matches.push({ key: key.name, entry, version, id: key.metadata && key.metadata.id });
+      if (matches.length >= PUBLISHED_BATCH) break;
+    }
+    if (result.list_complete || !result.cursor) break;
+    cursor = result.cursor;
+  }
+
+  // At most PUBLISHED_BATCH a call keeps within the free plan's subrequests; the rest wait for the next publish.
+  for (const match of matches) {
+    const id = SUBMISSION_ID_RE.test(match.id || "") ? match.id : await store.get(match.key);
+    const record = id ? await getRecord(c, id) : null;
+    if (record && record.state === "review") {
+      Object.assign(record, { state: "listed", updated: seconds(c) });
+      await putRecord(c, record);
+      await postDiscord(c, record.discord,
+        `**${inert(match.entry)}** ${match.version} by <@${record.discord}> is now listed: ${THEME_PAGE}${match.entry}`);
+    }
+    await store.delete(match.key);
+  }
+  return empty(204);
+}
+
+// Every "<entry id>@<version>" the index lists, the newest version and the earlier ones.
+async function readIndex(c) {
+  try {
+    const url = new URL(c.cfg.indexUrl);
+    // GitHub Pages caches for minutes; a fresh query string asks for the index just published.
+    url.searchParams.set("fresh", String(c.now()));
+    const response = await c.fetch(url.toString(), { headers: { Accept: "application/json", "Cache-Control": "no-cache" } });
+    if (response.status !== 200) return null;
+    const text = await readCappedText(response, INDEX_CAP);
+    const index = text === null ? null : JSON.parse(text);
+    if (!index || !Array.isArray(index.entries)) return null;
+    const listed = new Set();
+    for (const item of index.entries) {
+      if (!item || typeof item.id !== "string") continue;
+      if (typeof item.version === "string") listed.add(item.id + "@" + item.version);
+      for (const earlier of Array.isArray(item.earlier) ? item.earlier : []) {
+        if (earlier && typeof earlier.version === "string") listed.add(item.id + "@" + earlier.version);
+      }
+    }
+    return listed;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Discord posts
+
+// Text from a submission is made inert before it reaches Discord: no mentions, no markdown, no links.
+function inert(text, limit = 100) {
+  const flat = String(text)
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ")
+    .replace(/[@`*_~|\\<>[\]()#:]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = Array.from(flat);
+  return chars.length > limit ? chars.slice(0, limit - 1).join("").trimEnd() + "…" : flat;
+}
+
+async function postDiscord(c, discordId, content) {
+  const hook = c.env.DISCORD_WEBHOOK_URL;
+  if (typeof hook !== "string" || !/^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\//.test(hook)) return;
+  if (!DISCORD_ID_RE.test(discordId || "")) return;
+  try {
+    // Only the one maker may be mentioned, whatever the text holds.
+    await c.fetch(hook, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content, allowed_mentions: { users: [discordId] } }),
+    });
+  } catch {
+    // A failed post never fails the request.
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// For the tests only
+
+export const __test = {
+  reset() {
+    memory.jwks = null;
+    memory.appKey = null;
+    memory.install = null;
+  },
+  memory,
+  makeSession,
+  verifySession,
+  pkcs1ToPkcs8,
+  importPrivateKeyPem,
+  inert,
+  constantTimeEqual,
+  context,
+  TAGS,
+  CAPS,
+};

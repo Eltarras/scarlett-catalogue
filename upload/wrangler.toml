@@ -1,0 +1,19 @@
+# The upload service for Scarlett's theme catalogue. See README.md.
+name = "scarlett-upload"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# Submissions, their files for a day, and the daily counts.
+# Create the namespace in the dashboard (Storage & Databases > KV) or with
+# `wrangler kv namespace create STORE`, then put its ID here.
+[[kv_namespaces]]
+binding = "STORE"
+id = "REPLACE_WITH_THE_KV_NAMESPACE_ID"
+
+# Text variables. Secrets are set apart, never here (see README.md).
+[vars]
+DISCORD_CLIENT_ID = "REPLACE_WITH_THE_DISCORD_APPLICATION_ID"
+GITHUB_APP_CLIENT_ID = "REPLACE_WITH_THE_GITHUB_APP_CLIENT_ID"
+OPEN = "false"
+# DISCORD_GUILD_ID = ""
+# TESTERS = ""
