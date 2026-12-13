@@ -2,7 +2,7 @@
 import json
 import os
 
-from .common import (BLOCK_REASONS, KINDS, LOGIN_RE, MAX_SOURCE_LENGTH, MAX_TAGS, SHA256_RE, STATUSES, is_int,
+from .common import (BLOCK_REASONS, DISCORD_HASH_RE, KINDS, LOGIN_RE, MAX_SOURCE_LENGTH, MAX_TAGS, SHA256_RE, STATUSES, is_int,
                      read_json, valid_id, valid_version, version_key)
 
 ENTRY_KEYS = ("kind", "id", "owners", "tags", "licence", "source", "status", "sample", "versions")
@@ -115,9 +115,45 @@ def manifest_name(repo, kind, entry_id):
     return name if isinstance(name, str) else None
 
 
-def owner_ids(entry):
+def owner_key(owner):
+    """("github", id) or ("discord", hash) for a well-formed owner record, else None. The kinds never match each other."""
+    if not isinstance(owner, dict) or ("github" in owner) == ("discord" in owner):
+        return None
+    if "github" in owner:
+        value = owner["github"]
+        return ("github", value) if is_int(value) and value > 0 else None
+    value = owner["discord"]
+    return ("discord", value) if isinstance(value, str) and DISCORD_HASH_RE.match(value) else None
+
+
+def owner_keys(entry):
+    """The keys of an entry's owners (see owner_key); malformed records give none."""
     owners = entry.get("owners") if isinstance(entry, dict) else None
-    return {owner.get("github") for owner in owners or [] if isinstance(owner, dict) and is_int(owner.get("github"))}
+    keys = {owner_key(owner) for owner in owners} if isinstance(owners, list) else set()
+    keys.discard(None)
+    return keys
+
+
+def owner_problems(owner):
+    """Sentences for what is wrong with one owner record."""
+    if not isinstance(owner, dict) or not owner:
+        return ["each owner must be an object."]
+    problems = []
+    if set(owner) - {"github", "login", "discord"}:
+        problems.append("an owner has an unknown key.")
+    if "github" in owner and not (is_int(owner["github"]) and owner["github"] > 0):
+        problems.append("an owner's github must be a numeric account ID.")
+    if "login" in owner and not (isinstance(owner["login"], str) and LOGIN_RE.match(owner["login"])):
+        problems.append("an owner's login isn't a GitHub login.")
+    if "login" in owner and "github" not in owner:
+        problems.append("an owner's login goes only with github.")
+    if "discord" in owner and not (isinstance(owner["discord"], str) and DISCORD_HASH_RE.match(owner["discord"])):
+        problems.append("an owner's discord must be 64 lower-case hex digits.")
+    if "github" not in owner and "discord" not in owner:
+        problems.append("an owner needs github or discord.")
+    if "github" in owner and "discord" in owner:
+        problems.append("an owner has github or discord, not both.")
+    return problems
 
 
 def entry_problems(entry, kind, entry_id, tags_allowed):
@@ -140,19 +176,7 @@ def entry_problems(entry, kind, entry_id, tags_allowed):
         problems.append("owners must list at least one owner.")
     else:
         for owner in owners:
-            if not isinstance(owner, dict) or not owner:
-                problems.append("each owner must be an object.")
-                continue
-            if set(owner) - {"github", "login", "discord"}:
-                problems.append("an owner has an unknown key.")
-            if "github" in owner and not (is_int(owner["github"]) and owner["github"] > 0):
-                problems.append("an owner's github must be a numeric account ID.")
-            if "login" in owner and not (isinstance(owner["login"], str) and LOGIN_RE.match(owner["login"])):
-                problems.append("an owner's login isn't a GitHub login.")
-            if "discord" in owner and not isinstance(owner["discord"], str):
-                problems.append("an owner's discord must be text.")
-            if "github" not in owner and "discord" not in owner:
-                problems.append("an owner needs github or discord.")
+            problems.extend(owner_problems(owner))
     tags = entry.get("tags")
     if not isinstance(tags, list) or len(tags) > MAX_TAGS or len(set(map(str, tags))) != len(tags) \
             or not all(tag in tags_allowed for tag in tags):

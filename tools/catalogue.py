@@ -4,6 +4,7 @@ The Scarlett catalogue's tools, one command each:
 
   parse-issue   an issue form's body into a submission
   fetch         a submission's attachments, from GitHub only
+  take-upload   a theme uploaded on Scarlett's website, as the upload workflow fetched it, into fetch's inputs
   prepare       the whole check of a submission; the entry's new state when it passes
   apply         prepare's output into the repository, checked again
   check-tree    whether the repository holds together
@@ -21,7 +22,8 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from cat import common  # noqa: E402
-from cat.common import KINDS, LOGIN_RE, SUPPORTED_KINDS, InternalError, write_json  # noqa: E402
+from cat.common import (DISCORD_HASH_RE, KINDS, LOGIN_RE, ROADS, SUPPORTED_KINDS, InternalError,  # noqa: E402
+                        Submitter, write_json)
 
 
 def _positive_int(text):
@@ -34,6 +36,12 @@ def _positive_int(text):
 def _login(text):
     if not LOGIN_RE.match(text):
         raise argparse.ArgumentTypeError("isn't a GitHub login")
+    return text
+
+
+def _discord_hash(text):
+    if not DISCORD_HASH_RE.match(text):
+        raise argparse.ArgumentTypeError("isn't a Discord owner hash (64 lower-case hex digits)")
     return text
 
 
@@ -60,15 +68,46 @@ def cmd_fetch(args):
     return 0 if fetch(submission, args.dir) else 1
 
 
+def _submitter(args, parser_error):
+    """The Submitter prepare's arguments name: a GitHub account with its login, or a Discord owner hash."""
+    github = args.submitter_id is not None or args.submitter_login is not None
+    if github == (args.submitter_discord is not None):
+        parser_error("give either --submitter-id and --submitter-login, or --submitter-discord")
+    if args.submitter_discord is not None:
+        return Submitter.discord(args.submitter_discord)
+    if args.submitter_id is None or args.submitter_login is None:
+        parser_error("--submitter-id and --submitter-login go together")
+    return Submitter.github(args.submitter_id, args.submitter_login)
+
+
+def cmd_take_upload(args):
+    from cat.common import load_tags
+    from cat.upload import UploadRefused, take_upload
+    try:
+        values = take_upload(args.dir, args.id, args.out, args.submission, KINDS[args.kind], load_tags())
+    except UploadRefused as error:
+        print(f"take-upload: refused: {error}", file=sys.stderr)
+        return 1
+    lines = [f"owner={values['owner']}", f"check_only={'true' if values['check_only'] else 'false'}"]
+    for line in lines:
+        print(line)
+    if args.github_output:
+        with open(args.github_output, "a", encoding="utf-8", newline="\n") as file:
+            file.write("\n".join(lines) + "\n")
+    return 0
+
+
 def cmd_prepare(args):
     from cat import prepare
     kind = KINDS[args.kind]
+    submitter = _submitter(args, args.parser_error)
     # A result.json left from an earlier run must never stand for this one when this one fails.
     stale = os.path.join(args.out, "result.json")
     if os.path.lexists(stale):
         os.remove(stale)
     inputs = prepare.inputs_from_submission(kind, args.submission, args.incoming)
-    outcome = prepare.run(inputs, args.repo, args.submitter_id, args.submitter_login, args.owner_id)
+    inputs.road = args.road
+    outcome = prepare.run(inputs, args.repo, submitter, None, args.owner_id)
     prepare.write_out(outcome, args.out)
     print("ok" if outcome.result["ok"] else f"{len(outcome.result['problems'])} problems")
     return 0
@@ -112,7 +151,7 @@ def cmd_check_tree(args):
 
 def cmd_check_pr(args):
     from cat.pr import check_pr
-    return _print_lines(check_pr(args.repo, args.base, args.author_id, args.owner_id))
+    return _print_lines(check_pr(args.repo, args.base, args.author_id, args.owner_id, intake=args.intake))
 
 
 def cmd_build_site(args):
@@ -171,10 +210,21 @@ def build_parser():
     p.add_argument("--incoming", required=True)
     p.add_argument("--repo", required=True)
     p.add_argument("--out", required=True)
-    p.add_argument("--submitter-id", type=_positive_int, required=True)
-    p.add_argument("--submitter-login", type=_login, required=True)
+    p.add_argument("--submitter-id", type=_positive_int, help="the GitHub account that sent it")
+    p.add_argument("--submitter-login", type=_login, help="that account's login")
+    p.add_argument("--submitter-discord", type=_discord_hash, help="or the Discord owner hash that uploaded it")
     p.add_argument("--owner-id", type=_positive_int, required=True)
-    p.set_defaults(run=cmd_prepare)
+    p.add_argument("--road", choices=ROADS, default="issue", help="how it was sent, for the report's wording")
+    p.set_defaults(run=cmd_prepare, parser_error=p.error)
+
+    p = commands.add_parser("take-upload", help="a fetched website upload into prepare's inputs")
+    p.add_argument("--dir", required=True, help="the upload workflow's fetched folder")
+    p.add_argument("--id", required=True, help="the submission ID (32 lower-case hex digits)")
+    p.add_argument("--out", required=True, help="a new folder for prepare's --incoming")
+    p.add_argument("--submission", required=True, help="where to write the submission JSON for prepare")
+    p.add_argument("--kind", choices=SUPPORTED_KINDS, default="theme")
+    p.add_argument("--github-output")
+    p.set_defaults(run=cmd_take_upload)
 
     p = commands.add_parser("apply", help="put prepare's output into the repository")
     p.add_argument("--artifact", required=True)
@@ -192,6 +242,8 @@ def build_parser():
     p.add_argument("--base", required=True)
     p.add_argument("--author-id", type=_positive_int, required=True)
     p.add_argument("--owner-id", type=_positive_int, required=True)
+    p.add_argument("--intake", action="store_true",
+                   help="opened by the intake, which checked the submitter: leave out the author's ownership rules")
     p.set_defaults(run=cmd_check_pr)
 
     p = commands.add_parser("build-site", help="build the published site")

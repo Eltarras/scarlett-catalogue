@@ -10,7 +10,7 @@ import stat
 
 from .common import (KINDS, KIND_BY_FOLDER, MiB, KiB, SEGMENT_RE, InternalError, read_json, sha256_bytes, valid_id,
                      valid_version)
-from .repo import ENTRY_KEYS
+from .repo import ENTRY_KEYS, owner_problems
 
 MAX_FILES = 600
 MAX_SRC_FILE = 512 * KiB
@@ -149,6 +149,9 @@ def apply(artifact, repo):
             raise Refused("entry.json changes the owners")
     elif len(entry["versions"]) != 1:
         raise Refused("a new entry must have exactly one version")
+    elif not isinstance(entry.get("owners"), list) or len(entry["owners"]) != 1 \
+            or owner_problems(entry["owners"][0]):
+        raise Refused("a new entry must have exactly one owner, a GitHub account or a Discord owner hash")
     elif os.path.exists(target) and os.listdir(target):
         raise Refused("the entry's folder exists without entry.json")
 

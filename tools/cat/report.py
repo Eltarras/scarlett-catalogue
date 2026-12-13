@@ -1,18 +1,35 @@
-"""report.md: what the maker and the reviewer read on the issue. Every value from the submission goes through clean()."""
+"""
+report.md: what the maker and the reviewer read on the issue, or on the upload page's status view. Every value from
+the submission goes through clean().
+"""
 from .common import clean, problem_count
 
 END = "Edit this issue and attach the fixed file; the checks run again."
 CHECK_ONLY_PASSED = "Everything passed. Untick 'Only check it' and tick the boxes under Confirm to submit it."
+
+# The same sentences for a theme uploaded on Scarlett's website, where there is no issue to edit.
+UPLOAD_END = "Upload the fixed file again; the checks run again."
+UPLOAD_CHECK_ONLY_PASSED = ("Everything passed. Send it again without 'Only check it', with the three boxes ticked, "
+                            "to submit it.")
+
+
+def end_sentence(road):
+    return UPLOAD_END if road == "upload" else END
+
+
+def check_only_sentence(road):
+    return UPLOAD_CHECK_ONLY_PASSED if road == "upload" else CHECK_ONLY_PASSED
 
 
 def _plural(count, word):
     return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
 
-def render(result, details):
+def render(result, details, road="issue"):
     """
     result: the result.json dictionary (its free text already cleaned).
     details: {"changes", "left_out" [(path, why)], "warnings" [lines]} from prepare.
+    road: "issue" or "upload", for the sentences that say what to do next.
     """
     lines = []
     if not result["ok"]:
@@ -21,11 +38,11 @@ def render(result, details):
         lines.append("")
         lines.extend(f"- {clean(problem, 600)}" for problem in problems)
         lines.append("")
-        lines.append(END)
+        lines.append(end_sentence(road))
         return "\n".join(lines) + "\n"
 
     if result["check_only"]:
-        lines.append(CHECK_ONLY_PASSED)
+        lines.append(check_only_sentence(road))
     else:
         lines.append(f"The checks passed. A person looks at the {result['kind']} before it is listed.")
     lines.append("")

@@ -53,6 +53,12 @@ LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$", re.ASCII)
 # A file name inside a package and in the catalogue tree: each segment of these characters, none starting with a dot.
 SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$", re.ASCII)
 
+# A Discord owner as the catalogue stores it: the upload service's keyed hash of the account, never the account's ID.
+DISCORD_HASH_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+
+# The two roads a submission comes by: the issue form, and the upload page on Scarlett's website.
+ROADS = ("issue", "upload")
+
 RESERVED_PREFIX = "scarlett."
 OWNER_ONLY_PREFIXES = ("example.", "scarlett-samples.")
 
@@ -69,6 +75,47 @@ THUMB_WIDTH = 640
 
 class InternalError(Exception):
     """Something went wrong that isn't the submission's fault: a checker that couldn't run, a broken input file."""
+
+
+@dataclass(frozen=True)
+class Submitter:
+    """
+    Who sent a submission: a GitHub account (its numeric ID, and its login when known) or a Discord owner hash.
+    Its key is (kind, value), so a GitHub account and a Discord hash never stand for each other.
+    """
+    kind: str                # "github" or "discord"
+    value: object            # the GitHub ID (int) or the Discord hash (str)
+    login: str = None        # GitHub only
+
+    @staticmethod
+    def github(account_id, login=None):
+        return Submitter("github", account_id, login)
+
+    @staticmethod
+    def discord(owner_hash):
+        return Submitter("discord", owner_hash)
+
+    @property
+    def key(self):
+        return (self.kind, self.value)
+
+    def valid(self):
+        if self.kind == "github":
+            return is_int(self.value) and self.value > 0
+        return self.kind == "discord" and isinstance(self.value, str) and DISCORD_HASH_RE.match(self.value) is not None
+
+    def is_repository_owner(self, owner_id):
+        """Only a GitHub account can be the repository's owner."""
+        return self.kind == "github" and is_int(owner_id) and self.value == owner_id
+
+    def record(self):
+        """The owner record for a new entry's entry.json."""
+        if self.kind == "discord":
+            return {"discord": self.value}
+        owner = {"github": self.value}
+        if self.login and LOGIN_RE.match(self.login):
+            owner["login"] = self.login
+        return owner
 
 
 def valid_id(value):
