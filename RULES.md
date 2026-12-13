@@ -22,7 +22,7 @@ You can withdraw what you submitted at any time. It stops being listed; copies p
 
 ## How a theme gets listed
 
-1. You send it with the **Submit a theme** form. Its `id` becomes yours: only the account that first submitted an `id` can send a new version of it.
+1. You upload it on Scarlett's website. Its `id` becomes yours: only the account that first submitted an `id` can send a new version of it.
 2. Scarlett's own checker reads it, the same code the import in Scarlett uses, and answers on your submission with anything it found.
 3. A person looks at the screenshots and the text. Then it is listed, or you are told why not.
 
