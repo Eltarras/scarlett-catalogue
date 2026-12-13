@@ -1,10 +1,70 @@
 {
   "schema": 1,
-  "sequence": 3,
-  "generated": "2026-12-13T13:29:54Z",
-  "commit": "9aa434ec280643d4c2f732e312aa6c6cca1bab89",
+  "sequence": 4,
+  "generated": "2026-12-13T13:32:24Z",
+  "commit": "ea4f0a6295adb3f63a7b1fb3093dd58ee88c8d85",
   "featured": [],
   "entries": [
+    {
+      "kind": "theme",
+      "id": "scarlett-samples.bottom-header",
+      "name": "Bottom header",
+      "author": "Scarlett guide",
+      "description": "The header and its tabs along the bottom of the screen, the button hints at the top right. A sample from the theme guide.",
+      "version": "1.0.0",
+      "added": "2026-12-13T13:32:10Z",
+      "published": "2026-12-13T13:32:10Z",
+      "file": {
+        "url": "https://eltarras.github.io/scarlett-catalogue/themes/scarlett-samples.bottom-header/1.0.0/scarlett-samples.bottom-header-1.0.0.scarlett-theme",
+        "size": 1359,
+        "sha256": "070a0e6d30ff872588e838b52b9059ded776101539cd10124e90d60664c8b8c8"
+      },
+      "earlier": [],
+      "requires": {
+        "scarlett": "0.2.6",
+        "api": 1
+      },
+      "base": "scarlett.default",
+      "changes": {
+        "screens": 1,
+        "templates": 0,
+        "values": 2
+      },
+      "colors": {
+        "background": "#0A0A0A",
+        "surface": "#1C1C1C",
+        "accent": null,
+        "text": "#FFFFFF"
+      },
+      "thumb": {
+        "url": "https://eltarras.github.io/scarlett-catalogue/themes/scarlett-samples.bottom-header/shots/thumb.webp",
+        "width": 640,
+        "height": 400,
+        "sha256": "52881fff0ce193c2bff7f57ba80ef969d91b70aefbe85bad383b8e9211f29ace"
+      },
+      "screenshots": [
+        {
+          "url": "https://eltarras.github.io/scarlett-catalogue/themes/scarlett-samples.bottom-header/shots/1.webp",
+          "width": 1600,
+          "height": 1000,
+          "sha256": "56e23cf9319853095b46dea42d1a651f99481cb7de6bb8e427bf8ea3eb32f402"
+        },
+        {
+          "url": "https://eltarras.github.io/scarlett-catalogue/themes/scarlett-samples.bottom-header/shots/2.webp",
+          "width": 1600,
+          "height": 1000,
+          "sha256": "2c2e15a3971903f9eef03eec07cdb2d84805f1ddfb4801ea8777c51ee18c3b32"
+        }
+      ],
+      "tags": [
+        "layout",
+        "dark"
+      ],
+      "licence": "CC-BY-4.0",
+      "source": "https://github.com/Eltarras/scarlett/tree/main/docs/make/examples/themes/example.bottom-header",
+      "review": "checked",
+      "sample": true
+    },
     {
       "kind": "theme",
       "id": "scarlett-samples.deep-sea",
