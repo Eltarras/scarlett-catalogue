@@ -40,7 +40,14 @@ jobs:
           BASE: ${{ github.base_ref }}
           AUTHOR: ${{ github.event.pull_request.user.id }}
           OWNER: ${{ github.repository_owner_id }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
         run: |
           set -o pipefail
+          # A pull request the intake opened (the Actions bot, from a branch here): its submitter was checked there.
+          intake=()
+          if [ "$AUTHOR" = "41898282" ] && [ "$HEAD_REPO" = "$REPO" ]; then
+            intake=(--intake)
+          fi
           python base/tools/catalogue.py check-pr --repo pr --base "origin/$BASE" --author-id "$AUTHOR" --owner-id "$OWNER" \
-            | tee -a "$GITHUB_STEP_SUMMARY"
+            "${intake[@]}" | tee -a "$GITHUB_STEP_SUMMARY"

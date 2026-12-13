@@ -25,6 +25,8 @@ Scarlett's website draws its gallery from that file.
 
 Use the **Submit a theme** form under Issues. It takes your theme as a `.zip` and one to five screenshots, checks them with the same code Scarlett's import uses, and answers on your issue. The same form checks a theme without submitting it.
 
+When uploading on the website is switched on, a theme can also be uploaded on Scarlett's website after signing in with a Discord account. It goes through the same checks and becomes the same kind of pull request. The catalogue never stores the Discord account: in its place, `entry.json` holds a keyed hash (`{"discord": "<64 hex digits>"}`) that only the upload service can make, and a new version must come from the same Discord account. That road runs while the repository variable `UPLOAD_SERVICE` holds the upload service's address.
+
 A theme's `id` belongs to the account that first submitted it; only that account can send a new version.
 
 ## Licences
