@@ -1,0 +1,42 @@
+{
+  "$schema": "https://eltarras.github.io/scarlett/theme-schema/theme.schema.json",
+  "apiVersion": 1,
+  "colors": {
+    "background": "#0B1320",
+    "backgroundPlain": "#142033",
+    "artWash": "#101A2A",
+    "surfaceSunken": "#0F1828",
+    "surface": "#16233A",
+    "surfaceRaised": "#1F2F4A",
+    "surfaceFocused": "#2B3F5F",
+    "artPlaceholder": "#22324D",
+    "divider": "#2A3A55",
+    "border": "#3E5373",
+    "text": "#F4F7FB",
+    "textStrong": "#E3EAF3",
+    "textBody": "#D5DEEA",
+    "textSecondary": "#B4C2D6",
+    "textTertiary": "#97A8C0",
+    "textDim": "#8596AE",
+    "accent": "#4FD1C5",
+    "accentMuted": "#3FB0A6",
+    "accentDim": "#2B7F78",
+    "textOnAccent": "#04201D",
+    "focusRing": "#7FE7DC",
+    "focusFill": "#264FD1C5",
+    "selection": "#E6F4F2",
+    "buttonPrimary": "#EAF6F4",
+    "callout": "#FFC857"
+  },
+  "radii": {
+    "radiusSmall": 8,
+    "radiusMedium": 12,
+    "radiusLarge": 14,
+    "radiusXL": 16,
+    "radiusXXL": 20
+  },
+  "durations": {
+    "durationNormal": 260,
+    "durationSlow": 420
+  }
+}

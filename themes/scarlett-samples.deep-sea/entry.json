@@ -1,0 +1,31 @@
+{
+  "kind": "theme",
+  "id": "scarlett-samples.deep-sea",
+  "owners": [
+    {
+      "github": 225860002,
+      "login": "Eltarras"
+    }
+  ],
+  "tags": [
+    "dark",
+    "colorful"
+  ],
+  "licence": "CC-BY-4.0",
+  "source": "https://github.com/Eltarras/scarlett/tree/main/docs/make/examples/themes/example.tokens",
+  "status": "listed",
+  "sample": true,
+  "versions": [
+    {
+      "version": "1.0.0",
+      "file": "1.0.0/scarlett-samples.deep-sea-1.0.0.scarlett-theme",
+      "sha256": "10537d60e327b19a56240d96ab3cfaf52f764b25f8b4d0809560f0e91b3cfff2",
+      "size": 1081,
+      "requires": {
+        "scarlett": "0.2.6",
+        "api": 1
+      },
+      "repacked": false
+    }
+  ]
+}

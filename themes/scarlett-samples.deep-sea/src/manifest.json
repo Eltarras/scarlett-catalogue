@@ -1,0 +1,12 @@
+{
+  "$schema": "https://eltarras.github.io/scarlett/theme-schema/manifest.schema.json",
+  "schemaVersion": 1,
+  "kind": "theme",
+  "apiVersion": 1,
+  "id": "scarlett-samples.deep-sea",
+  "name": "Deep Sea",
+  "version": "1.0.0",
+  "theme": "theme.json",
+  "author": "Scarlett guide",
+  "description": "Scarlett in deep blue with a sea-green accent, softer corners and a little slower motion. Tokens only: every screen keeps Scarlett Default's layout. A sample from the theme guide."
+}
