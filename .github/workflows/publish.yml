@@ -1,0 +1,70 @@
+# Builds the published catalogue from main (the index and every listed file) and commits it to the gh-pages branch,
+# which GitHub Pages serves. Every index ever published is a commit there.
+name: Publish
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/setup
+        with:
+          save-cache: "true"
+
+      - name: Check everything listed
+        run: python tools/catalogue.py check-tree --repo .
+
+      - name: Build the site
+        env:
+          SEQUENCE: ${{ github.run_number }}
+          COMMIT: ${{ github.sha }}
+          SITE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: |
+          site="$(printf '%s' "$SITE" | tr '[:upper:]' '[:lower:]')"
+          python tools/catalogue.py build-site --repo . --out "$RUNNER_TEMP/site" --base-url "$site" --sequence "$SEQUENCE" --commit "$COMMIT"
+
+      - name: Commit it to gh-pages
+        env:
+          SEQUENCE: ${{ github.run_number }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          pages="$RUNNER_TEMP/pages"
+          if git ls-remote --exit-code --heads origin gh-pages > /dev/null; then
+            git fetch --quiet origin gh-pages
+            git worktree add --quiet "$pages" origin/gh-pages
+            git -C "$pages" checkout --quiet -B gh-pages
+          else
+            git worktree add --quiet --detach "$pages"
+            git -C "$pages" checkout --quiet --orphan gh-pages
+          fi
+          git -C "$pages" rm -r --quiet --ignore-unmatch .
+          git -C "$pages" clean -fdxq
+          cp -R "$RUNNER_TEMP/site/." "$pages/"
+          git -C "$pages" add --all
+          if git -C "$pages" diff --cached --quiet; then
+            echo "Nothing changed."
+            exit 0
+          fi
+          git -C "$pages" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet -m "Publish $SEQUENCE from ${COMMIT:0:12}"
+          git -C "$pages" push --quiet origin gh-pages

@@ -1,0 +1,62 @@
+name: Submit a theme
+description: Send a theme to the Scarlett catalogue, send a new version of yours, or just have one checked.
+title: "Theme: "
+labels: ["submission"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Scarlett's own checker reads your theme a minute or two after you press **Create**, and answers here with what it found. If it passes, a person looks at it before it is listed.
+
+        To fix or change something afterwards, **edit this issue** and attach the new file: the checks run again.
+  - type: textarea
+    id: file
+    attributes:
+      label: Theme file
+      description: |
+        Drag one `.zip` into this box: your theme's folder zipped any way you like, or your `.scarlett-theme` with `.zip` added to the end of its name. (GitHub only takes files it knows, and it knows `.zip`.) To update a theme, keep its `id` and raise its `version`.
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: Drag in 1 to 5 pictures of Scarlett with your theme on (PNG or JPEG, at least 640 wide). The first is the one the gallery shows. Not needed if you only want the theme checked.
+  - type: dropdown
+    id: tags
+    attributes:
+      label: Tags
+      description: Up to four that fit.
+      multiple: true
+      options:
+        - dark
+        - light
+        - colorful
+        - minimal
+        - blades
+        - layout
+        - high-contrast
+        - retro
+        - tv
+  - type: input
+    id: source
+    attributes:
+      label: Source link
+      description: Optional. Where the theme's files live, if you keep them somewhere public.
+      placeholder: https://
+  - type: checkboxes
+    id: only-check
+    attributes:
+      label: Only check
+      description: Tick this to have the theme checked without sending it in. Untick it later to submit.
+      options:
+        - label: Only check it, don't submit yet
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Confirm
+      description: Needed to submit. Not needed for a check.
+      options:
+        - label: I made this theme, or I have the right to share it.
+        - label: It uses no other company's name, logo or artwork.
+        - label: I have read the catalogue's rules (RULES.md) and agree that the theme is shared under CC BY 4.0.

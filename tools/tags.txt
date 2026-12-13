@@ -1,0 +1,9 @@
+dark
+light
+colorful
+minimal
+blades
+layout
+high-contrast
+retro
+tv

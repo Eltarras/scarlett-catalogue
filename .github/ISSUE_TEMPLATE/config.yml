@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Something wrong in Scarlett itself
+    url: https://github.com/Eltarras/scarlett/issues
+    about: Faults and ideas for the launcher go to Scarlett's own repository.
+  - name: Questions about making a theme
+    url: https://eltarras.github.io/scarlett/make/
+    about: The guides, from an empty folder to a finished theme.

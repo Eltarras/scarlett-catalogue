@@ -1,0 +1,46 @@
+# Checks a pull request made by hand: that it touches one entry, that its author owns it, and everything the
+# catalogue asks of a package. The tools run from the base branch, never from the pull request, and the job can only
+# read.
+name: Check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check the pull request
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.base_ref }}
+          path: base
+          persist-credentials: false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./base/.github/actions/setup
+        with:
+          root: base
+
+      - name: Check
+        env:
+          BASE: ${{ github.base_ref }}
+          AUTHOR: ${{ github.event.pull_request.user.id }}
+          OWNER: ${{ github.repository_owner_id }}
+        run: |
+          set -o pipefail
+          python base/tools/catalogue.py check-pr --repo pr --base "origin/$BASE" --author-id "$AUTHOR" --owner-id "$OWNER" \
+            | tee -a "$GITHUB_STEP_SUMMARY"

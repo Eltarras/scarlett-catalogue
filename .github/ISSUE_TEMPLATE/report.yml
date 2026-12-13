@@ -1,0 +1,19 @@
+name: Report a theme or plugin
+description: Something in the catalogue breaks Scarlett, breaks the rules, or isn't the maker's to share.
+title: "Report: "
+labels: ["report"]
+body:
+  - type: input
+    id: entry
+    attributes:
+      label: Which one
+      description: Its name or ID, as the gallery shows it.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What is wrong
+      description: What happens, and on which Scarlett version if it is a fault.
+    validations:
+      required: true

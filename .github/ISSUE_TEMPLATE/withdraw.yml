@@ -1,0 +1,12 @@
+name: Withdraw my theme
+description: Take a theme you submitted out of the catalogue. Copies people already installed keep working.
+title: "Withdraw: "
+labels: ["withdraw"]
+body:
+  - type: input
+    id: entry
+    attributes:
+      label: Which one
+      description: Its ID, such as ada.midnight. Send this from the account that submitted it.
+    validations:
+      required: true
