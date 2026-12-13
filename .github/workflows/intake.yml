@@ -91,7 +91,7 @@ jobs:
     steps:
       - name: Submissions aren't open
         if: needs.check.result == 'success' && needs.check.outputs.taken != 'true'
-        run: gh issue comment "$ISSUE" --body "Thank you. The catalogue isn't taking themes yet, so this one wasn't checked. It will be announced on the Scarlett Discord when it opens."
+        run: gh issue comment "$ISSUE" --body "Thank you. Themes are sent on Scarlett's website, not here: https://eltarras.github.io/scarlett/themes/upload.html. This one wasn't checked."
 
       - name: The checks couldn't run
         if: needs.check.result != 'success'
