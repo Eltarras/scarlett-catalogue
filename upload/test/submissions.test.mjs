@@ -724,6 +724,32 @@ test("a dispatch refused with 422 is tried once more without the run's details",
   assert.equal(world.db.count("sent:all"), 1);
 });
 
+test("each send logs which way GitHub took it, with the submission's ID and nothing else", async () => {
+  const dispatch = `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`;
+  const ways = {
+    named: null,
+    "no-details": () => new Response(null, { status: 204 }),
+    "refused-details": (request) =>
+      ("return_run_details" in JSON.parse(request.body)
+        ? jsonResponse(422, { message: "Invalid request." })
+        : new Response(null, { status: 204 })),
+  };
+  for (const [way, answer] of Object.entries(ways)) {
+    const world = setup();
+    if (answer) world.web.on("POST", dispatch, answer);
+    const lines = [];
+    const log = console.log;
+    console.log = (...words) => lines.push(words.join(" "));
+    let id;
+    try {
+      ({ id } = await sentSubmission(world));
+    } finally {
+      console.log = log;
+    }
+    assert.deepEqual(lines.filter((line) => line.includes("checks started")), [`upload service: checks started for ${id}, run ${way}`]);
+  }
+});
+
 test("a dispatch refused twice is a failure, tried no third time", async () => {
   const world = setup();
   const dispatch = `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`;

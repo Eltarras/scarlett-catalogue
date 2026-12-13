@@ -1158,19 +1158,25 @@ async function startWorkflow(c, id) {
   // With the run's details asked for, GitHub answers 200 and names the run; without them it answers 204 (API
   // version 2022-11-28, the one sent here).
   let response = await githubCall(c, "POST", path, token, { ...body, return_run_details: true });
+  let refused = false;
   if (response.status === 422) {
+    refused = true;
     // 422 is GitHub refusing the request as it is written; nothing was started. Should it ever be that one optional
     // field it refuses, the same request without it still starts the checks, and the run just isn't named. Tried
     // once; a second refusal is the answer.
     await cancelStream(response.body);
     response = await githubCall(c, "POST", path, token, body);
   }
-  if (response.status === 204) return { url: null, id: null };
+  if (response.status === 204) {
+    saidHowStarted(id, refused ? "refused-details" : "no-details");
+    return { url: null, id: null };
+  }
   if (response.status === 200) {
     const value = await response.json().catch(() => null);
     const prefix = `https://github.com/${repo}/actions/runs/`;
     const url = value && typeof value.html_url === "string" ? value.html_url : null;
     const run = value && Number.isSafeInteger(value.workflow_run_id) && value.workflow_run_id > 0 ? String(value.workflow_run_id) : null;
+    saidHowStarted(id, run ? "named" : refused ? "refused-details" : "no-details");
     return {
       // Only a run page of this repository is kept, so the status view never shows another link.
       url: url && url.startsWith(prefix) && /^[0-9]+(\/attempts\/[0-9]+)?$/.test(url.slice(prefix.length)) ? url : null,
@@ -1179,6 +1185,15 @@ async function startWorkflow(c, id) {
   }
   if (response.status === 401) memory.install = null;
   throw new Error("dispatch " + response.status);
+}
+
+// One line in the Worker's log for each send, saying which way GitHub took the request: "named" (it gave the run's
+// number, so only that run may fetch and answer the submission), "no-details" (it started the checks without naming
+// the run) or "refused-details" (it refused the request with the run's details asked for and took it without). In
+// the last two no run number is stored and any run of the workflow on main may fetch and answer. The line carries
+// the submission's own ID and nothing else: no run number, no account.
+function saidHowStarted(id, how) {
+  console.log(`upload service: checks started for ${id}, run ${how}`);
 }
 
 // The installation token lives about an hour; it is kept in memory and refreshed five minutes before it ends.
