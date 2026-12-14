@@ -23,3 +23,10 @@ DISCORD_CLIENT_ID = "REPLACE_WITH_THE_DISCORD_APPLICATION_ID"
 GITHUB_APP_CLIENT_ID = "REPLACE_WITH_THE_GITHUB_APP_CLIENT_ID"
 OPEN = "false"
 # TESTERS = ""
+# The Creator role in Scarlett's Discord server. Off until both the server's ID here and the secret
+# DISCORD_BOT_TOKEN are set. The role is CREATOR_ROLE_ID, or else the one role named CREATOR_ROLE_NAME ("Creator").
+# CREATOR_ROLE_AT is "review" (a theme sent for review earns it) or "listed" (only a listed one).
+# DISCORD_GUILD_ID = ""
+# CREATOR_ROLE_ID = ""
+# CREATOR_ROLE_NAME = "Creator"
+# CREATOR_ROLE_AT = "review"

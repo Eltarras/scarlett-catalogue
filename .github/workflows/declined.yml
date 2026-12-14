@@ -1,0 +1,65 @@
+# When a theme's pull request from the website upload service is closed without being merged, tells that service, so
+# the maker's upload page reads "declined" instead of waiting for a review that has ended.
+# Safe on pull_request_target: it runs this file as it is on main, checks nothing out and reads no file of the pull
+# request. All it takes from the pull request is its branch name and its number; it tells the service only the
+# theme's ID and version, read from the branch name and held to the catalogue's own patterns, and the number. The
+# service moves only an upload that is waiting on exactly that pull request.
+# Runs only while the repository variable UPLOAD_SERVICE holds the upload service's origin (https://…, no path).
+# The catalogue holds no secret for it: the service trusts GitHub's OIDC token for this workflow on main.
+name: Declined
+
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  tell-upload-service:
+    name: Tell the upload service
+    if: >-
+      github.event.pull_request.merged == false
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && startsWith(github.event.pull_request.head.ref, 'submit/theme/')
+      && vars.UPLOAD_SERVICE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Post to /declined
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PULL: ${{ github.event.pull_request.number }}
+          SERVICE: ${{ vars.UPLOAD_SERVICE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$SERVICE" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "UPLOAD_SERVICE isn't an https:// origin."; exit 1; }
+          # submit/theme/<entry>/<version>, as tools/open-pull.sh names it. The patterns are the Worker's and
+          # tools/cat/common.py's ID_RE and VERSION_RE; anything else isn't an upload's branch.
+          rest="${HEAD_REF#submit/theme/}"
+          entry="${rest%%/*}"
+          version="${rest#*/}"
+          entry_re='^[a-z0-9]+(-[a-z0-9]+)*(\.[a-z0-9]+(-[a-z0-9]+)*)+$'
+          version_re='^[0-9]+(\.[0-9]+){1,3}$'
+          if [[ "$rest" != */* ]] || ! [[ "$entry" =~ $entry_re ]] || [ "${#entry}" -gt 64 ] \
+              || ! [[ "$version" =~ $version_re ]] || [ "${#version}" -gt 40 ] || ! [[ "$PULL" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            echo "Not an upload's branch; nothing to tell."
+            exit 0
+          fi
+          trap 'rm -f "$RUNNER_TEMP/request.h" "$RUNNER_TEMP/service.h"' EXIT
+          audience="$(jq -rn --arg v "$SERVICE" '$v|@uri')"
+          printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$RUNNER_TEMP/request.h"
+          token="$(curl -sS --fail --proto =https --max-redirs 0 --max-time 30 -H @"$RUNNER_TEMP/request.h" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r '.value // empty')"
+          rm -f "$RUNNER_TEMP/request.h"
+          [ -n "$token" ] || { echo "No OIDC token."; exit 1; }
+          echo "::add-mask::$token"
+          printf 'Authorization: Bearer %s\n' "$token" > "$RUNNER_TEMP/service.h"
+          unset token
+          body="$(jq -cn --arg entry "$entry" --arg version "$version" --argjson pull "$PULL" \
+            '{entry: $entry, version: $version, pull: $pull}')"
+          curl -sS --fail --proto =https --max-redirs 0 --max-time 60 -X POST -H @"$RUNNER_TEMP/service.h" \
+            -H 'Content-Type: application/json' --data-binary "$body" "$SERVICE/declined"
+          rm -f "$RUNNER_TEMP/service.h"

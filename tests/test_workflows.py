@@ -274,5 +274,52 @@ class IntakeWorkflowTest(unittest.TestCase):
         self.assertEqual(steps[0]["env"]["BASE_COMMIT"], "${{ github.sha }}")
 
 
+class DeclinedWorkflowTest(unittest.TestCase):
+    """It runs on pull_request_target, so it must never run anything from the pull request."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(os.path.dirname(UPLOAD), "declined.yml"), encoding="utf-8") as file:
+            cls.text = file.read()
+        cls.workflow = parse_yaml(cls.text)
+        cls.jobs = cls.workflow["jobs"]
+
+    def test_trigger_and_permissions(self):
+        self.assertEqual(self.workflow["on"], {"pull_request_target": {"types": "[closed]"}})
+        self.assertEqual(self.workflow["permissions"], {})
+        self.assertEqual(set(self.jobs), {"tell-upload-service"})
+        job = self.jobs["tell-upload-service"]
+        self.assertEqual(job["permissions"], {"id-token": "write"})
+        self.assertIn("timeout-minutes", job)
+
+    def test_only_closed_unmerged_upload_branches_of_this_repository(self):
+        job = self.jobs["tell-upload-service"]
+        parts = [part.strip() for part in condition(job["if"]).replace("\n", " ").split("&&")]
+        self.assertEqual(parts, [
+            "github.event.pull_request.merged == false",
+            "github.event.pull_request.head.repo.full_name == github.repository",
+            "startsWith(github.event.pull_request.head.ref, 'submit/theme/')",
+            "vars.UPLOAD_SERVICE != ''",
+        ])
+
+    def test_nothing_is_checked_out_and_event_values_come_through_env(self):
+        steps = self.jobs["tell-upload-service"]["steps"]
+        self.assertEqual(len(steps), 1)
+        self.assertNotIn("uses", steps[0])
+        self.assertNotIn("actions/checkout", self.text)
+        self.assertEqual(steps[0]["env"], {
+            "HEAD_REF": "${{ github.event.pull_request.head.ref }}",
+            "PULL": "${{ github.event.pull_request.number }}",
+            "SERVICE": "${{ vars.UPLOAD_SERVICE }}",
+        })
+        run = steps[0]["run"]
+        self.assertNotIn("${{", run)
+        self.assertNotIn("set -x", run)
+        self.assertNotIn("GITHUB_STEP_SUMMARY", run)
+        self.assertIn("--argjson pull \"$PULL\"", run)
+        self.assertIn("--proto =https --max-redirs 0 --max-time 60", run)
+        self.assertIn('"$SERVICE/declined"', run)
+
+
 if __name__ == "__main__":
     unittest.main()

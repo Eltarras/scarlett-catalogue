@@ -18,11 +18,11 @@ test("/config answers without a session", async () => {
   const response = await world.request("GET", "/config");
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
-    open: false, limits: { account: 3, total: 50 }, caps: { theme: 1048576, shot: 2097152, shots: 5 },
+    open: false, limits: { account: 3, total: 50 }, caps: { theme: 1048576, shot: 2097152, shots: 5 }, creator_role: false,
   });
   const open = setup({ env: { DAILY_PER_ACCOUNT: "5", DAILY_TOTAL: "9" } });
   assert.deepEqual(await (await open.request("GET", "/config")).json(), {
-    open: true, limits: { account: 5, total: 9 }, caps: { theme: 1048576, shot: 2097152, shots: 5 },
+    open: true, limits: { account: 5, total: 9 }, caps: { theme: 1048576, shot: 2097152, shots: 5 }, creator_role: false,
   });
 });
 
@@ -640,7 +640,7 @@ test("another account's submission reads as missing everywhere", async () => {
     assert.deepEqual(await response.json(), missingBody);
   }
   const list = await (await world.request("GET", "/submissions", { session: other })).json();
-  assert.deepEqual(list, { submissions: [] });
+  assert.deepEqual(list, { submissions: [], creator: null });
 });
 
 test("every page call but /config needs a session", async () => {

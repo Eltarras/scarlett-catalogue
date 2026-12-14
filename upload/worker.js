@@ -22,6 +22,9 @@ const DEFAULTS = {
   REPOSITORY_ID: "1495052656",
   WORKFLOW: "upload.yml",
   PUBLISH_WORKFLOW: "publish.yml",
+  DECLINED_WORKFLOW: "declined.yml",
+  CREATOR_ROLE_NAME: "Creator",
+  CREATOR_ROLE_AT: "review",
   SITE_ORIGIN: "https://eltarras.github.io",
   UPLOAD_PAGE: "https://eltarras.github.io/scarlett/themes/upload.html",
   INDEX_URL: "https://eltarras.github.io/scarlett-catalogue/v1/index.json",
@@ -72,6 +75,25 @@ const PUBLISHED_BATCH = 20;
 const JSON_BODY_CAP = 16 * 1024;
 const RESULT_BODY_CAP = 64 * 1024;
 const INDEX_CAP = 8 * MiB;
+// The Creator role. Discord is asked again for an account after a wait that depends on how the last try ended: soon
+// for an account that hasn't joined the server yet (it may join any moment), later when Discord was down, and an hour
+// when the bot or the role is set up wrong, which needs the owner.
+const ROLE_ABSENT_RETRY_SECONDS = 60;
+const ROLE_FAILED_RETRY_SECONDS = 10 * 60;
+const ROLE_MISCONFIGURED_RETRY_SECONDS = 60 * 60;
+const ROLE_RETRY_SECONDS = {
+  absent: ROLE_ABSENT_RETRY_SECONDS,
+  failed: ROLE_FAILED_RETRY_SECONDS,
+  misconfigured: ROLE_MISCONFIGURED_RETRY_SECONDS,
+};
+// A role found by its name is kept for an hour; a lookup that found none is tried again after a minute.
+const ROLE_NAME_SECONDS = 60 * 60;
+const ROLE_NAME_RETRY_SECONDS = 60;
+const DISCORD_BOT_TIMEOUT_MS = 4000;
+const DISCORD_BODY_CAP = 256 * 1024;
+// Discord's error codes for an account that isn't in the server, and for one that doesn't exist.
+const DISCORD_UNKNOWN_MEMBER = 10007;
+const DISCORD_UNKNOWN_USER = 10013;
 
 const OIDC_ISSUER = "https://token.actions.githubusercontent.com";
 const OIDC_JWKS_URL = OIDC_ISSUER + "/.well-known/jwks";
@@ -117,7 +139,7 @@ const SAY = {
 };
 
 // Module memory, kept between requests on the same isolate. Every entry has an expiry.
-const memory = { jwks: null, appKey: null, install: null, ready: null };
+const memory = { jwks: null, appKey: null, install: null, ready: null, role: null };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Entry point
@@ -130,7 +152,7 @@ const worker = {
     if (path === "/login" || path === "/callback") {
       return guard(c, () => (path === "/login" ? login(c) : callback(c)));
     }
-    if (path === "/published" || path.startsWith("/intake/")) {
+    if (path === "/published" || path === "/declined" || path.startsWith("/intake/")) {
       return guard(c, () => workflowRoute(c));
     }
     if (request.method === "OPTIONS") return preflight(c);
@@ -177,6 +199,10 @@ function config(env) {
     (typeof env.TESTERS === "string" ? env.TESTERS : "").split(",").map((s) => s.trim()).filter((s) => DISCORD_ID_RE.test(s)),
   );
   const uploadPage = text("UPLOAD_PAGE").split("#")[0];
+  const discordId = (name) => {
+    const value = text(name);
+    return typeof value === "string" && DISCORD_ID_RE.test(value) ? value : null;
+  };
   return {
     open: env.OPEN === "true",
     testers,
@@ -184,6 +210,12 @@ function config(env) {
     repositoryId: text("REPOSITORY_ID"),
     workflow: text("WORKFLOW"),
     publishWorkflow: text("PUBLISH_WORKFLOW"),
+    declinedWorkflow: text("DECLINED_WORKFLOW"),
+    guildId: discordId("DISCORD_GUILD_ID"),
+    // Kept as written: one that is set but isn't an ID reads as set up wrong, rather than falling back to the name.
+    creatorRoleId: text("CREATOR_ROLE_ID") ?? null,
+    creatorRoleName: text("CREATOR_ROLE_NAME"),
+    creatorRoleAt: text("CREATOR_ROLE_AT") === "listed" ? "listed" : "review",
     siteOrigin: text("SITE_ORIGIN").replace(/\/+$/, ""),
     uploadPage,
     indexUrl: text("INDEX_URL"),
@@ -574,6 +606,8 @@ function configAnswer(c) {
     open: c.cfg.open,
     limits: { account: c.cfg.perAccount, total: c.cfg.total },
     caps: { theme: CAPS.theme, shot: CAPS.shot, shots: CAPS.shots },
+    // Whether the page should mention the Creator role at all.
+    creator_role: creatorSettings(c) !== null,
   });
 }
 
@@ -643,6 +677,8 @@ async function ready(c) {
       db.prepare("CREATE TABLE IF NOT EXISTS submissions (id TEXT PRIMARY KEY, owner TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL, wait TEXT, body TEXT NOT NULL)"),
       db.prepare("CREATE INDEX IF NOT EXISTS submissions_owner ON submissions (owner, created)"),
       db.prepare("CREATE TABLE IF NOT EXISTS pieces (id TEXT NOT NULL, piece TEXT NOT NULL, taken INTEGER NOT NULL, made INTEGER NOT NULL, PRIMARY KEY (id, piece))"),
+      // Never cleared: it holds only owner hashes, and a role given once is never asked for again.
+      db.prepare("CREATE TABLE IF NOT EXISTS roles (owner TEXT PRIMARY KEY, state TEXT NOT NULL, tried INTEGER NOT NULL)"),
       db.prepare("DELETE FROM counters WHERE day < ?").bind(keep),
       db.prepare("DELETE FROM submissions WHERE created < ?").bind(seconds(c) - RECORD_SECONDS),
       db.prepare("DELETE FROM pieces WHERE made < ?").bind(seconds(c) - 2 * BYTES_SECONDS),
@@ -1090,6 +1126,7 @@ async function send(c, id) {
 
 // --- Reading
 
+// Every stored state reads as itself ("declined" too), but for a send in progress and a run that never answered.
 function statusOf(c, record) {
   // A send in progress reads as checking: the checks start a moment later. One still "sending" after two minutes
   // was cut off, and reads as failed.
@@ -1124,9 +1161,155 @@ async function listSubmissions(c) {
   const { db } = await ready(c);
   const found = await db.prepare("SELECT body FROM submissions WHERE owner = ? ORDER BY created DESC, id LIMIT ?")
     .bind(owner, LIST_LIMIT).all();
-  const records = (Array.isArray(found.results) ? found.results : []).map((row) => parseRecord(c, row.body));
-  const submissions = records.filter((record) => record && record.owner === owner).map((record) => statusOf(c, record));
-  return json(200, { submissions });
+  const records = (Array.isArray(found.results) ? found.results : []).map((row) => parseRecord(c, row.body))
+    .filter((record) => record && record.owner === owner);
+  const submissions = records.map((record) => statusOf(c, record));
+  return json(200, { submissions, creator: await creatorRole(c, session, owner, records) });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The Creator role in Scarlett's Discord server
+//
+// A maker whose theme reached review (or, with CREATOR_ROLE_AT "listed", the catalogue) is given the role by the bot.
+// It happens here, when the maker's list is read, because only a signed-in request has the Discord ID, and it is
+// never stored. What is stored is how the last try for an owner hash ended, in `roles`; "given" is asked for once.
+// The role is never taken away.
+
+// The settings, or null when the feature is off: it needs a bot token and the server's ID. The token isn't one the
+// service needs to work, so a missing one turns the feature off instead of refusing.
+function creatorSettings(c) {
+  const token = typeof c.env.DISCORD_BOT_TOKEN === "string" ? c.env.DISCORD_BOT_TOKEN.trim() : "";
+  if (token.length < 16 || !c.cfg.guildId) return null;
+  return {
+    token,
+    guild: c.cfg.guildId,
+    roleId: c.cfg.creatorRoleId,
+    roleName: c.cfg.creatorRoleName,
+    states: c.cfg.creatorRoleAt === "listed" ? ["listed"] : ["review", "listed"],
+  };
+}
+
+// What the page is told: "given", "join" (it qualifies but the account isn't in the server), or null. Nothing in
+// here may fail the list: on any error the list answers as it would without the feature.
+async function creatorRole(c, session, owner, records) {
+  const settings = creatorSettings(c);
+  if (!settings) return null;
+  try {
+    return await creatorStep(c, settings, session, owner, records);
+  } catch (error) {
+    console.log("upload service: creator role unexpected", error && error.name);
+    return null;
+  }
+}
+
+async function creatorStep(c, settings, session, owner, records) {
+  const { db } = await ready(c);
+  const found = await db.prepare("SELECT state, tried FROM roles WHERE owner = ?").bind(owner).all();
+  const row = Array.isArray(found.results) && found.results[0] ? found.results[0] : null;
+  if (row && row.state === "given") return "given";
+
+  // The list holds the newest ten only. Before the first try an older qualifying upload is looked for too; after it,
+  // the list alone decides, which keeps every later read to the one query above.
+  let qualifies = records.some((record) => settings.states.includes(record.state));
+  if (!qualifies && !row) {
+    const states = marks(settings.states.length);
+    const older = await db.prepare(`SELECT 1 FROM submissions WHERE owner = ? AND state IN (${states}) LIMIT 1`)
+      .bind(owner, ...settings.states).all();
+    qualifies = Array.isArray(older.results) && older.results.length > 0;
+  }
+  if (!qualifies) return null;
+
+  const wait = row ? ROLE_RETRY_SECONDS[row.state] : undefined;
+  const due = !row || !Number.isSafeInteger(row.tried) || wait === undefined || seconds(c) - row.tried >= wait;
+  if (!due) return row.state === "absent" ? "join" : null;
+  if (!DISCORD_ID_RE.test(session.sub)) return null;
+
+  const { outcome, status } = await giveRole(c, settings, session.sub);
+  // Only the kind of the outcome: never the token, the account, the owner hash or an address holding the account.
+  console.log("upload service: creator role", outcome, status);
+  await db.prepare("INSERT INTO roles (owner, state, tried) VALUES (?, ?, ?) "
+    + "ON CONFLICT (owner) DO UPDATE SET state = excluded.state, tried = excluded.tried")
+    .bind(owner, outcome, seconds(c)).run();
+  return outcome === "given" ? "given" : outcome === "absent" ? "join" : null;
+}
+
+// Gives the role: { outcome, status }, the outcome one of "given", "absent", "failed", "misconfigured" and the status
+// Discord's HTTP status, or 0 when there was none.
+async function giveRole(c, settings, discordId) {
+  const role = await creatorRoleId(c, settings);
+  if (!role.id) return { outcome: role.outcome, status: role.status };
+  const answer = await discordBot(c, settings, "PUT", `/guilds/${settings.guild}/members/${discordId}/roles/${role.id}`);
+  if (!answer) return { outcome: "failed", status: 0 };
+  const status = answer.status;
+  if (status >= 200 && status < 300) return { outcome: "given", status };
+  const code = answer.body && answer.body.code;
+  if (status === 404 && (code === DISCORD_UNKNOWN_MEMBER || code === DISCORD_UNKNOWN_USER)) {
+    return { outcome: "absent", status };
+  }
+  // 429 and Discord's own faults pass; any other refusal (a token without the permission, a role above the bot's, an
+  // unknown role or server) needs the owner.
+  if (status === 429 || status >= 500 || status < 400) return { outcome: "failed", status };
+  return { outcome: "misconfigured", status };
+}
+
+// The role's ID: CREATOR_ROLE_ID, or the one role in the server named CREATOR_ROLE_NAME. A name is looked up with the
+// bot token and kept in memory for an hour; a lookup that failed is kept for a minute, so it isn't made on every
+// request. Gives { id } or { id: null, outcome, status }.
+async function creatorRoleId(c, settings) {
+  if (settings.roleId !== null) {
+    if (DISCORD_ID_RE.test(settings.roleId)) return { id: settings.roleId };
+    return { id: null, outcome: "misconfigured", status: 0 };
+  }
+  const key = settings.guild + "|" + settings.roleName;
+  const cached = memory.role;
+  if (cached && cached.key === key && cached.until > c.now()) return cached.found;
+
+  let found;
+  const answer = await discordBot(c, settings, "GET", `/guilds/${settings.guild}/roles`);
+  const status = answer ? answer.status : 0;
+  if (!answer || status === 429 || status >= 500) found = { id: null, outcome: "failed", status };
+  else if (status !== 200 || !Array.isArray(answer.body)) found = { id: null, outcome: "misconfigured", status };
+  else {
+    // Two roles with the name, or none, can't be told apart from a mistake: the owner names the role by ID instead.
+    const named = answer.body.filter((role) => role && role.name === settings.roleName && typeof role.id === "string");
+    found = named.length === 1 && DISCORD_ID_RE.test(named[0].id)
+      ? { id: named[0].id } : { id: null, outcome: "misconfigured", status: answer.status };
+  }
+  const keep = found.id ? ROLE_NAME_SECONDS : ROLE_NAME_RETRY_SECONDS;
+  memory.role = { key, found, until: c.now() + keep * 1000 };
+  return found;
+}
+
+// One call to Discord's API as the bot, cut off after four seconds: { status, body } with the JSON body or null, or
+// null when Discord couldn't be reached in time.
+async function discordBot(c, settings, method, path) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DISCORD_BOT_TIMEOUT_MS);
+  try {
+    const response = await c.fetch(DISCORD_API + path, {
+      method,
+      headers: {
+        Authorization: "Bot " + settings.token,
+        "User-Agent": `DiscordBot (https://github.com/${c.cfg.repository}, 1)`,
+        ...(method === "PUT" ? { "X-Audit-Log-Reason": "Uploaded a theme" } : {}),
+      },
+      // An empty body, so the PUT goes out with Content-Length: 0, which Discord wants.
+      body: method === "PUT" ? "" : undefined,
+      signal: controller.signal,
+    });
+    const text = response.status === 204 ? "" : await readCappedText(response, DISCORD_BODY_CAP);
+    let body = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      // A body that isn't JSON is read by its status alone.
+    }
+    return { status: response.status, body };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1287,6 +1470,11 @@ async function workflowRoute(c) {
     if (method !== "POST") return notAllowed();
     await requireWorkflow(c, c.cfg.publishWorkflow);
     return published(c);
+  }
+  if (path === "/declined") {
+    if (method !== "POST") return notAllowed();
+    await requireWorkflow(c, c.cfg.declinedWorkflow);
+    return declined(c);
   }
   const parts = path.split("/").slice(1);
   const id = parts[1] || "";
@@ -1515,6 +1703,32 @@ async function published(c) {
   return empty(204);
 }
 
+// --- A pull request closed without a merge: its uploads read as declined
+//
+// Only the uploads that were waiting on that very pull request are moved: closing an older pull request for the same
+// entry and version never declines a newer upload. Nothing is posted; only "sent for review" and "now listed" are.
+// The answer is the same whether anything matched or not: the workflow has nothing to learn from it.
+async function declined(c) {
+  const body = await readJsonBody(c.request, JSON_BODY_CAP);
+  const { entry, version, pull } = body;
+  if (typeof entry !== "string" || entry.length > MAX_ENTRY_ID_LENGTH || !ENTRY_ID_RE.test(entry)
+      || typeof version !== "string" || version.length > MAX_VERSION_LENGTH || !VERSION_RE.test(version)
+      || !Number.isSafeInteger(pull) || pull < 1) {
+    return errorJson(400, "invalid", SAY.invalid);
+  }
+  const address = `https://github.com/${c.cfg.repository}/pull/${pull}`;
+  const { db } = await ready(c);
+  const found = await db.prepare("SELECT body FROM submissions WHERE wait = ?").bind(`${entry}@${version}`).all();
+  const waiting = (Array.isArray(found.results) ? found.results : []).map((row) => parseRecord(c, row.body))
+    .filter((record) => record && record.state === "review" && record.pull === address);
+  for (const record of waiting) {
+    // The entry, the version, the report and the link stay, so the maker sees which pull request it was.
+    Object.assign(record, { state: "declined", updated: seconds(c) });
+    await moveRecord(c, record, "review");
+  }
+  return empty(204);
+}
+
 // Every "<entry id>@<version>" the index lists, the newest version and the earlier ones, with the entry's name and
 // its author's name.
 async function readIndex(c) {
@@ -1584,6 +1798,7 @@ worker.__test = {
     memory.appKey = null;
     memory.install = null;
     memory.ready = null;
+    memory.role = null;
   },
   memory,
   makeSession,

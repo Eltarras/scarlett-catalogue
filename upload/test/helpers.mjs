@@ -19,6 +19,11 @@ export const OTHER_USER = "876543210987654321";
 export const RUN_URL = `https://github.com/${REPO}/actions/runs/42`;
 export const PULL_URL = `https://github.com/${REPO}/pull/7`;
 export const START = Date.UTC(2026, 11, 13, 12, 0, 0);
+// The Creator role: a bot token, the server and the role, as the tests set them.
+export const BOT_TOKEN = "bot-token-for-tests-0123456789abcdef";
+export const GUILD = "333333333333333333";
+export const ROLE = "444444444444444444";
+export const CREATOR_ENV = { DISCORD_BOT_TOKEN: BOT_TOKEN, DISCORD_GUILD_ID: GUILD, CREATOR_ROLE_ID: ROLE };
 
 // --- Keys, made once.
 
@@ -338,8 +343,15 @@ export function setup({ env: extra = {}, index = indexWith([]) } = {}) {
   web.on("POST", `https://api.github.com/repos/${REPO}/actions/workflows/upload.yml/dispatches`,
     () => jsonResponse(200, { workflow_run_id: 42, run_url: "x", html_url: RUN_URL }));
   web.on("GET", "https://token.actions.githubusercontent.com/.well-known/jwks", () => jsonResponse(200, JWKS));
-  // The catalogue's index.
   const world = { clock, kv, db, web, env, index };
+  // Discord as the bot sees it: what giving a role answers, and the server's roles. Tests change both.
+  world.bot = {
+    put: () => new Response(null, { status: 204 }),
+    roles: [{ id: GUILD, name: "@everyone" }, { id: ROLE, name: "Creator" }],
+  };
+  web.on("PUT", `https://discord.com/api/v10/guilds/${GUILD}/members/`, (call) => world.bot.put(call));
+  web.on("GET", `https://discord.com/api/v10/guilds/${GUILD}/roles`, () => jsonResponse(200, world.bot.roles));
+  // The catalogue's index.
   web.on("GET", "https://eltarras.github.io/scarlett-catalogue/v1/index.json", () => jsonResponse(200, world.index));
 
   world.request = async (method, path, { headers = {}, body, session, token, origin } = {}) => {
@@ -366,6 +378,16 @@ export function setup({ env: extra = {}, index = indexWith([]) } = {}) {
   world.oidc = (overrides = {}, options = {}) => oidcToken(oidcClaims(overrides, clock.now), options);
   world.publishOidc = (overrides = {}) =>
     world.oidc({ workflow_ref: `${REPO}/.github/workflows/publish.yml@refs/heads/main`, ...overrides });
+  world.declinedOidc = (overrides = {}) =>
+    world.oidc({ workflow_ref: `${REPO}/.github/workflows/declined.yml@refs/heads/main`, ...overrides });
+
+  // A submission sent and answered by the checks: { session, id }. With a pull request it ends in "review".
+  world.answered = async (answer, overrides = {}, user = USER) => {
+    const sent = await sentSubmission(world, overrides, {}, user);
+    const response = await world.request("POST", `/intake/${sent.id}/result`, { token: world.oidc(), body: answer });
+    if (response.status !== 204) throw new Error("result " + response.status);
+    return sent;
+  };
 
   return world;
 }

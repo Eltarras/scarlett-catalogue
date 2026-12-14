@@ -12,7 +12,7 @@ For the page (JSON, CORS for `SITE_ORIGIN` only, `Authorization: Bearer <session
 
 | Call | What |
 | --- | --- |
-| `GET /config` | Whether uploads are open, the limits and size caps. |
+| `GET /config` | Whether uploads are open, the limits and size caps, and whether the Creator role is on. |
 | `GET /login` | Sends the browser to Discord's sign-in. |
 | `GET /callback` | Discord sends the browser back here; it goes on to the upload page with `#session=…` or `#error=…`. |
 | `GET /me` | The signed-in name, themes left to send today, and whether this account may upload (if not, why). |
@@ -21,7 +21,7 @@ For the page (JSON, CORS for `SITE_ORIGIN` only, `Authorization: Bearer <session
 | `PUT /submissions/<id>/shots/<n>` | Screenshot `n` (1 to 5). |
 | `POST /submissions/<id>/send` | Starts the checks. Counts against the daily limits. |
 | `GET /submissions/<id>` | Where the submission stands. |
-| `GET /submissions` | The account's last ten submissions. |
+| `GET /submissions` | The account's last ten submissions, and where it stands with the Creator role (see below). |
 
 For the catalogue's workflows (a GitHub Actions OIDC token as proof):
 
@@ -31,18 +31,20 @@ For the catalogue's workflows (a GitHub Actions OIDC token as proof):
 | `GET /intake/<id>/theme`, `GET /intake/<id>/shots/<n>` | Its files. |
 | `POST /intake/<id>/result` | What the checks found. The files are deleted. |
 | `POST /published` | After a publish: marks what the published index now lists. |
+| `POST /declined` | After a theme's pull request was closed without a merge (`declined.yml`): `{ "entry", "version", "pull" }`. The uploads waiting on exactly that pull request read as `declined`. Nothing is posted. |
 
 The full shapes are in the contract the page, the Worker and the workflow share.
 
 ## What it stores
 
-The files wait in one KV namespace, bound as `STORE`. The submissions' records and the day's counts are in a D1 database, bound as `DB`: a limit needs a count that two requests at the same moment can't both read as the same number, and a submission's state must read the same for every request, and KV gives neither. The Worker makes its three tables itself and clears what is past its time on the first request of each day.
+The files wait in one KV namespace, bound as `STORE`. The submissions' records and the day's counts are in a D1 database, bound as `DB`: a limit needs a count that two requests at the same moment can't both read as the same number, and a submission's state must read the same for every request, and KV gives neither. The Worker makes its four tables itself and clears what is past its time on the first request of each day.
 
 | Where | What | Kept for |
 | --- | --- | --- |
 | KV `sub/<id>/theme`, `sub/<id>/shot/<n>` | The files. | 1 day, or until the result arrives |
 | D1 `submissions` | One row a submission: an owner hash, what was sent (file name and sizes, tags, source link), the state and the result. | 30 days |
 | D1 `pieces` | One row for each file of a submission that was taken in: the submission's ID and which file. Nothing about the maker. | 2 days |
+| D1 `roles` | One row an owner hash that qualified for the Creator role: how the last try to give it ended (`given`, `absent`, `failed`, `misconfigured`) and when. | Always |
 | D1 `counters`: `new:…`, `bytes:…`, `sent:…`, `check:…` | Today's counts: uploads started and their announced bytes, themes sent for review, full checks. By owner hash and for everyone. | 2 days |
 
 Three things happen once however many requests ask at the same moment, each because one guarded statement in D1 lets one of them through. A file is written once: its row in `pieces` is claimed before the bytes go to KV, and the bytes are held to the announced length on the way. A request that is cut off while it writes can't let its claim go, so a claim that has stood for five minutes with nothing in storage can be taken again; that is the only way a file is written a second time. A submission is sent once: its row goes from `draft` to `sending` before the workflow is started, and to `checking` after; if the service is cut off in between, the row stays `sending`, reads as failed after two minutes, and the theme is uploaded again. A result is taken once: the row leaves `checking` with it.
@@ -51,7 +53,7 @@ Who owns a theme ID is not decided here. The key of `submissions` is the random 
 
 A run of the upload workflow can read and answer only the submission it was started for: GitHub names the run when the Worker starts it (`return_run_details`), and the run's token must carry that run's ID. The field is part of GitHub's REST API version 2022-11-28, the version the Worker sends (the 2026-03-10 version drops it and always names the run). Should GitHub refuse the request with 422, the Worker sends it once more without the field: the checks start all the same, no run number is stored and the run isn't held to its ID (see Known limits).
 
-The owner hash is an HMAC of the Discord ID. The Discord ID and the Discord name are stored nowhere; they are in the signed session the browser holds for an hour. The Discord access token is revoked as soon as the account is known and is never stored. Nothing is logged but the kind of an unexpected error.
+The owner hash is an HMAC of the Discord ID. The Discord ID and the Discord name are stored nowhere; they are in the signed session the browser holds for an hour. The Discord access token is revoked as soon as the account is known and is never stored. The Creator role doesn't change this: the Discord ID is used to give the role only inside the signed-in request that reads the account's list, and what is stored is whether the role was given, by owner hash. The log never holds an account: it gets the kind of an unexpected error, the ID of a submission whose checks started, and how a try to give the role ended.
 
 The posts in the results channel never mention an account. When a theme is sent for review the post holds its ID, its version and the pull request's link, and nothing the maker wrote. When it is listed the post holds its name and its author's name as the catalogue lists them.
 
@@ -78,7 +80,7 @@ Text variables:
 - `GITHUB_APP_CLIENT_ID`: the GitHub App's client ID.
 - `OPEN`: `"true"` lets everyone upload. Anything else lets only `TESTERS` upload.
 - `TESTERS`: optional. Discord IDs, separated by commas, who may upload while it isn't open.
-- Optional, with defaults in the code: `REPOSITORY`, `REPOSITORY_ID`, `WORKFLOW`, `PUBLISH_WORKFLOW`, `SITE_ORIGIN`, `UPLOAD_PAGE`, `INDEX_URL`, `DAILY_PER_ACCOUNT` (3 themes sent for review a day by one account), `DAILY_TOTAL` (50 by everyone), `DAILY_DRAFTS` (150 uploads started a day by everyone), `MIN_ACCOUNT_AGE_DAYS` (0, which is off; with 7, a Discord account must be a week old to upload; testers are never held back).
+- Optional, with defaults in the code: `REPOSITORY`, `REPOSITORY_ID`, `WORKFLOW`, `PUBLISH_WORKFLOW`, `DECLINED_WORKFLOW` (`declined.yml`), `SITE_ORIGIN`, `UPLOAD_PAGE`, `INDEX_URL`, `DAILY_PER_ACCOUNT` (3 themes sent for review a day by one account), `DAILY_TOTAL` (50 by everyone), `DAILY_DRAFTS` (150 uploads started a day by everyone), `MIN_ACCOUNT_AGE_DAYS` (0, which is off; with 7, a Discord account must be a week old to upload; testers are never held back).
 
 The limits are counted when a theme is sent, not when an upload is started. A full check that submits nothing doesn't count against them: an account may have twice `DAILY_PER_ACCOUNT` of those a day, everyone together twice `DAILY_TOTAL`. An account may start three times `DAILY_PER_ACCOUNT` uploads a day.
 
@@ -98,18 +100,29 @@ Secrets (set as encrypted variables, never in `wrangler.toml`):
 - `SESSION_KEY`: a long random string. Signs the sign-in sessions.
 - `OWNER_KEY`: a long random string. Makes the owner hashes. Changing it orphans every existing submission and theme ownership, so set it once.
 - `DISCORD_WEBHOOK_URL`: optional. Without it, nothing is posted to Discord.
+- `DISCORD_BOT_TOKEN`: optional. The token of the Discord bot that gives the Creator role (`wrangler secret put DISCORD_BOT_TOKEN`). Without it the role is off.
 
 `SESSION_KEY` and `OWNER_KEY` must be at least 16 characters; the service refuses to work otherwise.
+
+The Creator role (optional):
+
+- `DISCORD_GUILD_ID`: the Scarlett server's ID. With it and `DISCORD_BOT_TOKEN` the role is on; without either, the service behaves as if it didn't exist and `/config` says `creator_role: false`.
+- `CREATOR_ROLE_ID`: the role's ID. Without it the role is found by its name, `CREATOR_ROLE_NAME` (`Creator`), looked up once an hour; no role or two roles with that name counts as set up wrong.
+- `CREATOR_ROLE_AT`: `review` (the default: a theme sent for review earns the role) or `listed` (only a listed one). A check-only upload, one with problems or a declined one never does.
+
+The bot needs to be in the server with the Manage Roles permission, and its own role must be above Creator in the server's role list. The role is given when the maker's upload page reads their list (`GET /submissions`), the one request that has the signed-in Discord ID. The answer's `creator` is `"given"`, `"join"` (it is earned but the account isn't in the server yet) or `null`. Once given, Discord isn't asked again for that account; otherwise it is asked again after a minute for an account that isn't in the server, ten minutes when Discord was down and an hour when the bot or the role is set up wrong. Each try writes one line to the Worker's log with its outcome and Discord's status, nothing else. The role is never taken away.
 
 The GitHub App needs the Actions: write permission on the catalogue repository, and nothing else. In the Discord application, add `<worker origin>/callback` as a redirect. Sign-in asks Discord for `identify` only; any Discord account may sign in.
 
 ## Known limits
 
-Three small ones, accepted as they are. None lets a theme into the catalogue that the checks would refuse; they are written down so a trial knows what to watch.
+Five small ones, accepted as they are. None lets a theme into the catalogue that the checks would refuse; they are written down so a trial knows what to watch.
 
 - **A run that GitHub didn't name isn't held to its submission.** The per-run check needs the run's number, which GitHub gives only when it answers the start request with the run's details. When it starts the checks without them (it answers 204, or it refuses the request with 422 and takes the one sent again without `return_run_details`), no number is stored and the check is skipped: any run of the upload workflow on `main` that knows the submission's ID may then fetch and answer it. The run is not found another way. Each send writes one line to the Worker's log saying which way it went, with the submission's ID and nothing else: `upload service: checks started for <id>, run named`, `… run no-details` or `… run refused-details`. In Cloudflare: the Worker → Logs. The first real send shows which one GitHub takes; `named` is the one where the check is on.
 - **A file still being written after five minutes could be written twice.** A claim on a file that has stood for five minutes with nothing stored can be taken again, so that a request that was cut off doesn't hold the file for good. A first request that is in fact still writing at that point (a very slow connection) and a second one would both write; they carry the same announced length, the last write is the one kept, and the checks run on whatever is there when the submission is sent.
 - **A passing upload that is then refused as taken stays in its run's artifact until the run ends.** The check job hands the theme and its report to the next job as an artifact. When that job finds the branch is another owner's, it answers the upload and deletes the artifact as its last step; until then (seconds to a minute) the files can be downloaded by anyone signed in to GitHub, the repository being public. If the job dies before that step, the artifact goes after one day.
+- **A closed pull request that is opened again still reads as not accepted.** Closing an upload's pull request tells the maker's page it wasn't accepted, and nothing tells it otherwise afterwards: if the pull request is reopened and merged, the theme is listed but that upload's card keeps saying "Not accepted" until its record goes after 30 days. Ask the maker to send the theme again instead of reopening.
+- **The Creator role is given once.** After Discord said yes for an account it is never asked again, so a member who leaves the server and comes back, or whose role was taken away by hand, doesn't get it a second time from the service. An account whose qualifying upload is no longer among its last ten, and which wasn't in the server when it was first tried, isn't tried again until a newer upload qualifies.
 
 ## Tests
 
@@ -123,4 +136,4 @@ Node 26 or later. No packages to install. The tests play Discord, GitHub and the
 
 Either paste `worker.js` as it is into the Worker's editor in Cloudflare's dashboard and set the bindings, variables and secrets there, or run `wrangler deploy` in this folder after putting the KV namespace's ID in `wrangler.toml` and setting the secrets with `wrangler secret put <NAME>`.
 
-Then set the catalogue repository's variable `UPLOAD_SERVICE` to the Worker's origin (`https://…`, no trailing slash).
+Then set the catalogue repository's variable `UPLOAD_SERVICE` to the Worker's origin (`https://…`, no trailing slash). The upload, publish and declined workflows all read it, and each proves itself to the service with its own OIDC token.
