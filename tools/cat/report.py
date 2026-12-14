@@ -9,8 +9,10 @@ CHECK_ONLY_PASSED = "Everything passed. Untick 'Only check it' and tick the boxe
 
 # The same sentences for a theme uploaded on Scarlett's website, where there is no issue to edit.
 UPLOAD_END = "Upload the fixed file again; the checks run again."
-UPLOAD_CHECK_ONLY_PASSED = ("Everything passed. Send it again without 'Only check it', with the three boxes ticked, "
-                            "to submit it.")
+# A check keeps no files, and the page's button under this sentence opens the form to pick them again: so it says the
+# theme was not sent, and what sending takes, without calling that a second send.
+UPLOAD_CHECK_ONLY_PASSED = ("Everything passed. This was only a check, so nothing was sent for review. To send it, "
+                            "pick the files again without 'Only check it' and tick the three boxes under Confirm.")
 
 
 def end_sentence(road):
