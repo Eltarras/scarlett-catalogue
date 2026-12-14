@@ -1,0 +1,30 @@
+{
+  "kind": "theme",
+  "id": "uploadtest.amber-highlight",
+  "owners": [
+    {
+      "discord": "b3e717f858e7fb76091fc8963f4e31305d5449c68d3516470414b34284de170e"
+    }
+  ],
+  "tags": [
+    "high-contrast",
+    "retro"
+  ],
+  "licence": "CC-BY-4.0",
+  "source": null,
+  "status": "listed",
+  "sample": false,
+  "versions": [
+    {
+      "version": "1.0.0",
+      "file": "1.0.0/uploadtest.amber-highlight-1.0.0.scarlett-theme",
+      "sha256": "bd94362b7006ec085e123972f99c6018bb63a0a1c5d5d3f7ba66a9a8723a3575",
+      "size": 515,
+      "requires": {
+        "scarlett": "0.2.6",
+        "api": 1
+      },
+      "repacked": true
+    }
+  ]
+}

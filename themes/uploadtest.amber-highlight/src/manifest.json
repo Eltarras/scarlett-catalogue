@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "kind": "theme",
+  "apiVersion": 1,
+  "id": "uploadtest.amber-highlight",
+  "name": "Amber highlight",
+  "version": "1.0.0",
+  "theme": "theme.json",
+  "author": "Upload test",
+  "description": "An amber highlight and rounder corners. Everything else is Scarlett Default. A test of the upload page."
+}
