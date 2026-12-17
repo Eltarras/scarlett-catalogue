@@ -272,3 +272,46 @@ test("the report route needs no session and sends no CORS headers", async () => 
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), null);
 });
+
+const HOOK_ID = "1582990000000000000";
+const HOOK_TOKEN = "reportHookToken_abcdefghijklmnopqrstuvwxyz-0123456789";
+const HOOK_URL = `https://discord.com/api/v10/webhooks/${HOOK_ID}/${HOOK_TOKEN}?wait=true`;
+
+test("with REPORT_WEBHOOK_URL a report goes through the webhook, without the bot's token", async () => {
+  const w = world({ REPORT_WEBHOOK_URL: `https://discord.com/api/webhooks/${HOOK_ID}/${HOOK_TOKEN}` });
+  w.web.on("POST", HOOK_URL, () => jsonResponse(200, { id: "2" }));
+  const { value: response, lines } = await logged(() => w.report());
+  assert.equal(response.status, 200);
+  const { id } = await response.json();
+  assert.equal(w.posts().length, 0);
+  const hooked = w.web.to("POST", HOOK_URL);
+  assert.equal(hooked.length, 1);
+  assert.equal(hooked[0].url, HOOK_URL);
+  assert.equal(hooked[0].headers.get("Authorization"), null);
+  const { payload, text } = await payloadOf(hooked[0]);
+  assert.match(payload.content, new RegExp(`^\\*\\*${id}\\*\\* · Controls`));
+  assert.deepEqual(payload.allowed_mentions, { parse: [] });
+  assert.equal(text, TEXT);
+  assert.ok(!lines.join("\n").includes(HOOK_TOKEN));
+  assert.equal((await (await w.request("GET", "/config")).json()).reports, true);
+});
+
+test("a webhook address that isn't Discord's turns reports off instead of falling back", async () => {
+  for (const hook of ["https://example.com/api/webhooks/1582990000000000000/abcdefghijklmnopqrstuvwxyz",
+    `https://discord.com/api/webhooks/${HOOK_ID}/${HOOK_TOKEN}?x=1`, "not a url"]) {
+    const w = world({ REPORT_WEBHOOK_URL: hook });
+    const response = await w.report();
+    assert.equal(response.status, 503);
+    assert.equal(w.posts().length, 0);
+    assert.equal((await (await w.request("GET", "/config")).json()).reports, false);
+  }
+});
+
+test("a failed webhook post gives the count back and answers unreachable", async () => {
+  const w = world({ REPORT_WEBHOOK_URL: `https://discordapp.com/api/webhooks/${HOOK_ID}/${HOOK_TOKEN}` });
+  let status = 500;
+  w.web.on("POST", HOOK_URL, () => jsonResponse(status, {}));
+  assert.equal((await w.report()).status, 502);
+  status = 200;
+  assert.equal((await w.report()).status, 200);
+});

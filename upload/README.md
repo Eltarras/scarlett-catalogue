@@ -121,7 +121,8 @@ The Creator role (optional):
 
 Problem reports (optional):
 
-- `REPORT_CHANNEL_ID`: the private channel reports are posted to. With it and `DISCORD_BOT_TOKEN`, reports are on.
+- `REPORT_WEBHOOK_URL` (secret): the private channel's webhook. When set, reports are posted through it, under the webhook's own name, and the bot isn't used for them.
+- `REPORT_CHANNEL_ID`: without the webhook, the private channel the bot posts reports to. With it and `DISCORD_BOT_TOKEN`, reports are on.
 - `REPORTS_PER_INSTALL` (10), `REPORTS_PER_NETWORK` (30), `REPORTS_TOTAL` (300): the daily limits (see [Problem reports](#problem-reports)).
 
 The bot needs to be in the server with the Manage Roles permission, and its own role must be above Creator in the server's role list. The role is given when the maker's upload page reads their list (`GET /submissions`), the one request that has the signed-in Discord ID. The answer's `creator` is `"given"`, `"join"` (it is earned but the account isn't in the server yet) or `null`. Once given, Discord isn't asked again for that account; otherwise it is asked again after a minute for an account that isn't in the server, ten minutes when Discord was down and an hour when the bot or the role is set up wrong. Each try writes one line to the Worker's log with its outcome and Discord's status, nothing else. The role is never taken away.
@@ -132,7 +133,7 @@ The GitHub App needs the Actions: write permission on the catalogue repository, 
 
 `POST /report` takes one report from the app: `{ "v": 1, "install", "category", "line", "version", "channel", "device", "windows", "report" }`. `install` is a random key the app made for itself (32 hex digits), used only for the limits. `category` is one of `crash`, `controls`, `power`, `library`, `display`, `other`; `line` is the player's own line (at most 200 characters, may be empty); `report` is the whole report as the player saw it before pressing Send, starting `Scarlett problem report`, at most 600 KiB. The app scrubs it before it is shown: profile paths and the Windows user name, email addresses, and anything that looks like a token or key are taken out on the device. The service doesn't read the report; it only checks its size and first line.
 
-The report is posted at once, by the bot, to `REPORT_CHANNEL_ID`: one message with the ID, the kind of problem, the player's line and the version, channel, device and Windows build, and the report attached as `SR-XXXXX.txt`. The player's text is escaped so Discord shows it as typed, mentions never ping, and links get no preview. The answer is `{ "id": "SR-XXXXX" }` (SR- and five of `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`).
+The report is posted at once, through `REPORT_WEBHOOK_URL` (or by the bot to `REPORT_CHANNEL_ID`): one message with the ID, the kind of problem, the player's line and the version, channel, device and Windows build, and the report attached as `SR-XXXXX.txt`. The player's text is escaped so Discord shows it as typed, mentions never ping, and links get no preview. The answer is `{ "id": "SR-XXXXX" }` (SR- and five of `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`).
 
 Nothing of a report is kept: not in KV, not in D1, not in the log. The log line is `upload service: report <id> <Discord's status>`. What is written is the counts below, named by an HMAC (with `OWNER_KEY`) of the install key and of `CF-Connecting-IP`, cleared with the other counts after two days.
 
@@ -144,7 +145,7 @@ Limits, counted before the post and given back when Discord doesn't take it (so 
 
 Each `429` carries `Retry-After`. Other answers: `400` `invalid` (not what the app sends), `413` `too-large`, `502` `unreachable` (Discord refused or didn't answer in eight seconds), `503` `not-configured` (no bot token or no channel).
 
-Reports are on when `DISCORD_BOT_TOKEN` (the Creator role's bot) and `REPORT_CHANNEL_ID` are both set; `/config` says `reports: true`. The bot needs View Channel, Send Messages and Attach Files in that channel, and nothing more for this.
+Reports are on when `REPORT_WEBHOOK_URL` is a Discord webhook address, or else when `DISCORD_BOT_TOKEN` (the Creator role's bot) and `REPORT_CHANNEL_ID` are both set; a webhook address that isn't Discord's turns them off; `/config` says `reports: true`. The bot needs View Channel, Send Messages and Attach Files in that channel, and nothing more for this.
 
 Anyone can call `POST /report`; the app has no secret to prove itself with. The limits are what hold it: at most `REPORTS_TOTAL` posts a day reach the channel, each a few hundred KiB, and a burst from one network is held to three a minute. D1 writes for a report are about ten rows, so 300 reports are 3,000 of the 100,000 a day.
 
