@@ -12,7 +12,7 @@
 // counts are in D1 (binding DB), which, unlike KV, answers every request with what the last one wrote.
 //
 // It also takes problem reports from the Scarlett app (POST /report) and posts each, with its log as a file, to a
-// private Discord channel through the bot. A report is never stored: only the day's counts, by keyed hashes of the
+// private Discord channel through its webhook (or the bot). A report is never stored: only the day's counts, by keyed hashes of the
 // install's random key and of the network address.
 //
 // One file, no imports, web-standard APIs only, so it can be pasted into Cloudflare's editor as it is and tested with
@@ -1368,12 +1368,22 @@ async function discordBot(c, settings, method, path) {
 // the day's counts, named by keyed hashes of the install's random key and of the network address, cleared with the
 // other counts after two days. The log line for a report is its ID and how the post went.
 
-// The bot and the channel, or null when reports are off: it needs the bot token and REPORT_CHANNEL_ID.
+// Where a report is posted, or null when reports are off. REPORT_WEBHOOK_URL (a secret: the channel's webhook, so the
+// posts come from a name of their own) comes first; without it, the bot token and REPORT_CHANNEL_ID.
 function reportSettings(c) {
+  const hook = typeof c.env.REPORT_WEBHOOK_URL === "string" ? c.env.REPORT_WEBHOOK_URL.trim() : "";
+  if (hook) {
+    const m = REPORT_WEBHOOK_RE.exec(hook);
+    // Rebuilt from its two parts, so a pasted query string or another host never reaches the post.
+    return m ? { url: `${DISCORD_API}/webhooks/${m[1]}/${m[2]}?wait=true` } : null;
+  }
   const token = typeof c.env.DISCORD_BOT_TOKEN === "string" ? c.env.DISCORD_BOT_TOKEN.trim() : "";
   if (token.length < 16 || !c.cfg.reportChannelId) return null;
-  return { token, channel: c.cfg.reportChannelId };
+  return { url: `${DISCORD_API}/channels/${c.cfg.reportChannelId}/messages`, token };
 }
+
+// A Discord webhook address as Discord gives it: its ID and its token.
+const REPORT_WEBHOOK_RE = /^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/(\d{15,25})\/([A-Za-z0-9_-]{20,200})\/?$/;
 
 async function reportRoute(c) {
   if (c.request.method !== "POST") return notAllowed();
@@ -1490,12 +1500,11 @@ async function postReport(c, settings, report, id) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REPORT_POST_TIMEOUT_MS);
   try {
-    const response = await c.fetch(`${DISCORD_API}/channels/${settings.channel}/messages`, {
+    const headers = { "User-Agent": `DiscordBot (https://github.com/${c.cfg.repository}, 1)` };
+    if (settings.token) headers.Authorization = "Bot " + settings.token;
+    const response = await c.fetch(settings.url, {
       method: "POST",
-      headers: {
-        Authorization: "Bot " + settings.token,
-        "User-Agent": `DiscordBot (https://github.com/${c.cfg.repository}, 1)`,
-      },
+      headers,
       body: form,
       signal: controller.signal,
     });
