@@ -4,6 +4,8 @@ A Cloudflare Worker that lets a maker send a theme to the catalogue from Scarlet
 
 The Worker holds the files for at most a day. It starts the catalogue's `upload.yml` workflow as a GitHub App, hands the files to that workflow only, and keeps what the workflow found. It never opens, unpacks or parses a file: files go from the request straight into KV and straight back out.
 
+It also takes problem reports from the Scarlett app (see [Problem reports](#problem-reports)) and posts each to a private Discord channel. A report is never stored.
+
 The whole service is one file, `worker.js`, with no dependencies and no build step.
 
 ## Endpoints
@@ -33,6 +35,12 @@ For the catalogue's workflows (a GitHub Actions OIDC token as proof):
 | `POST /published` | After a publish: marks what the published index now lists. |
 | `POST /declined` | After a theme's pull request was closed without a merge (`declined.yml`): `{ "entry", "version", "pull" }`. The uploads waiting on exactly that pull request read as `declined`. Nothing is posted. |
 
+For the Scarlett app (JSON, no session, no CORS):
+
+| Call | What |
+| --- | --- |
+| `POST /report` | A problem report from Settings → Updates and about → Report a problem. Posted to the reports channel with the report attached; answers `{ "id": "SR-XXXXX" }`. See [Problem reports](#problem-reports). |
+
 The full shapes are in the contract the page, the Worker and the workflow share.
 
 ## What it stores
@@ -46,6 +54,7 @@ The files wait in one KV namespace, bound as `STORE`. The submissions' records a
 | D1 `pieces` | One row for each file of a submission that was taken in: the submission's ID and which file. Nothing about the maker. | 2 days |
 | D1 `roles` | One row an owner hash that qualified for the Creator role: how the last try to give it ended (`given`, `absent`, `failed`, `misconfigured`) and when. | Always |
 | D1 `counters`: `new:…`, `bytes:…`, `sent:…`, `check:…` | Today's counts: uploads started and their announced bytes, themes sent for review, full checks. By owner hash and for everyone. | 2 days |
+| D1 `counters`: `rmin:…`, `rminnet:…`, `report:…`, `reportnet:…` | Problem reports this minute and today, by a keyed hash of the install's random key and of the network address, and for everyone. Nothing else of a report. | 2 days |
 
 Three things happen once however many requests ask at the same moment, each because one guarded statement in D1 lets one of them through. A file is written once: its row in `pieces` is claimed before the bytes go to KV, and the bytes are held to the announced length on the way. A request that is cut off while it writes can't let its claim go, so a claim that has stood for five minutes with nothing in storage can be taken again; that is the only way a file is written a second time. A submission is sent once: its row goes from `draft` to `sending` before the workflow is started, and to `checking` after; if the service is cut off in between, the row stays `sending`, reads as failed after two minutes, and the theme is uploaded again. A result is taken once: the row leaves `checking` with it.
 
@@ -100,7 +109,7 @@ Secrets (set as encrypted variables, never in `wrangler.toml`):
 - `SESSION_KEY`: a long random string. Signs the sign-in sessions.
 - `OWNER_KEY`: a long random string. Makes the owner hashes. Changing it orphans every existing submission and theme ownership, so set it once.
 - `DISCORD_WEBHOOK_URL`: optional. Without it, nothing is posted to Discord.
-- `DISCORD_BOT_TOKEN`: optional. The token of the Discord bot that gives the Creator role (`wrangler secret put DISCORD_BOT_TOKEN`). Without it the role is off.
+- `DISCORD_BOT_TOKEN`: optional. The token of the Discord bot that gives the Creator role and posts problem reports (`wrangler secret put DISCORD_BOT_TOKEN`). Without it the role and reports are off.
 
 `SESSION_KEY` and `OWNER_KEY` must be at least 16 characters; the service refuses to work otherwise.
 
@@ -110,9 +119,34 @@ The Creator role (optional):
 - `CREATOR_ROLE_ID`: the role's ID. Without it the role is found by its name, `CREATOR_ROLE_NAME` (`Creator`), looked up once an hour; no role or two roles with that name counts as set up wrong.
 - `CREATOR_ROLE_AT`: `review` (the default: a theme sent for review earns the role) or `listed` (only a listed one). A check-only upload, one with problems or a declined one never does.
 
+Problem reports (optional):
+
+- `REPORT_CHANNEL_ID`: the private channel reports are posted to. With it and `DISCORD_BOT_TOKEN`, reports are on.
+- `REPORTS_PER_INSTALL` (10), `REPORTS_PER_NETWORK` (30), `REPORTS_TOTAL` (300): the daily limits (see [Problem reports](#problem-reports)).
+
 The bot needs to be in the server with the Manage Roles permission, and its own role must be above Creator in the server's role list. The role is given when the maker's upload page reads their list (`GET /submissions`), the one request that has the signed-in Discord ID. The answer's `creator` is `"given"`, `"join"` (it is earned but the account isn't in the server yet) or `null`. Once given, Discord isn't asked again for that account; otherwise it is asked again after a minute for an account that isn't in the server, ten minutes when Discord was down and an hour when the bot or the role is set up wrong. Each try writes one line to the Worker's log with its outcome and Discord's status, nothing else. The role is never taken away.
 
 The GitHub App needs the Actions: write permission on the catalogue repository, and nothing else. In the Discord application, add `<worker origin>/callback` as a redirect. Sign-in asks Discord for `identify` only; any Discord account may sign in.
+
+## Problem reports
+
+`POST /report` takes one report from the app: `{ "v": 1, "install", "category", "line", "version", "channel", "device", "windows", "report" }`. `install` is a random key the app made for itself (32 hex digits), used only for the limits. `category` is one of `crash`, `controls`, `power`, `library`, `display`, `other`; `line` is the player's own line (at most 200 characters, may be empty); `report` is the whole report as the player saw it before pressing Send, starting `Scarlett problem report`, at most 600 KiB. The app scrubs it before it is shown: profile paths and the Windows user name, email addresses, and anything that looks like a token or key are taken out on the device. The service doesn't read the report; it only checks its size and first line.
+
+The report is posted at once, by the bot, to `REPORT_CHANNEL_ID`: one message with the ID, the kind of problem, the player's line and the version, channel, device and Windows build, and the report attached as `SR-XXXXX.txt`. The player's text is escaped so Discord shows it as typed, mentions never ping, and links get no preview. The answer is `{ "id": "SR-XXXXX" }` (SR- and five of `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`).
+
+Nothing of a report is kept: not in KV, not in D1, not in the log. The log line is `upload service: report <id> <Discord's status>`. What is written is the counts below, named by an HMAC (with `OWNER_KEY`) of the install key and of `CF-Connecting-IP`, cleared with the other counts after two days.
+
+Limits, counted before the post and given back when Discord doesn't take it (so a report that failed can be sent again at once):
+
+- One a minute from an install, three a minute from a network: `429` `limit-minute`.
+- `REPORTS_PER_INSTALL` (10) a UTC day from an install, `REPORTS_PER_NETWORK` (30) from a network: `429` `limit-day`.
+- `REPORTS_TOTAL` (300) a day from everyone: `429` `limit-total`.
+
+Each `429` carries `Retry-After`. Other answers: `400` `invalid` (not what the app sends), `413` `too-large`, `502` `unreachable` (Discord refused or didn't answer in eight seconds), `503` `not-configured` (no bot token or no channel).
+
+Reports are on when `DISCORD_BOT_TOKEN` (the Creator role's bot) and `REPORT_CHANNEL_ID` are both set; `/config` says `reports: true`. The bot needs View Channel, Send Messages and Attach Files in that channel, and nothing more for this.
+
+Anyone can call `POST /report`; the app has no secret to prove itself with. The limits are what hold it: at most `REPORTS_TOTAL` posts a day reach the channel, each a few hundred KiB, and a burst from one network is held to three a minute. D1 writes for a report are about ten rows, so 300 reports are 3,000 of the 100,000 a day.
 
 ## Known limits
 

@@ -287,7 +287,8 @@ export class FakeWeb {
     const method = (init.method || "GET").toUpperCase();
     const headers = new Headers(init.headers || {});
     const body = typeof init.body === "string" ? init.body : init.body === undefined ? undefined : String(init.body);
-    const call = { url, method, headers, body };
+    // raw: the body as sent, for one that isn't text (the report's form with its file).
+    const call = { url, method, headers, body, raw: init.body };
     this.calls.push(call);
     const route = this.routes.find((r) => r.method === method && url.startsWith(r.prefix));
     if (!route) throw new Error(`unexpected fetch ${method} ${url}`);
