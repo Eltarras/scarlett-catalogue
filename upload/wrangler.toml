@@ -30,3 +30,8 @@ OPEN = "false"
 # CREATOR_ROLE_ID = ""
 # CREATOR_ROLE_NAME = "Creator"
 # CREATOR_ROLE_AT = "review"
+# Problem reports from the app (POST /report). Off until REPORT_CHANNEL_ID and the secret DISCORD_BOT_TOKEN are set.
+# REPORT_CHANNEL_ID = ""
+# REPORTS_PER_INSTALL = "10"
+# REPORTS_PER_NETWORK = "30"
+# REPORTS_TOTAL = "300"

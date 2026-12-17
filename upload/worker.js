@@ -11,6 +11,10 @@
 // Where things are: the files wait in KV (binding STORE) for at most a day; the submissions' records and the day's
 // counts are in D1 (binding DB), which, unlike KV, answers every request with what the last one wrote.
 //
+// It also takes problem reports from the Scarlett app (POST /report) and posts each, with its log as a file, to a
+// private Discord channel through the bot. A report is never stored: only the day's counts, by keyed hashes of the
+// install's random key and of the network address.
+//
 // One file, no imports, web-standard APIs only, so it can be pasted into Cloudflare's editor as it is and tested with
 // `node --test`. `__test`, on the default export, exists for the tests only.
 
@@ -32,6 +36,9 @@ const DEFAULTS = {
   DAILY_TOTAL: "50",
   DAILY_DRAFTS: "150",
   MIN_ACCOUNT_AGE_DAYS: "0",
+  REPORTS_PER_INSTALL: "10",
+  REPORTS_PER_NETWORK: "30",
+  REPORTS_TOTAL: "300",
 };
 
 const MiB = 1024 * 1024;
@@ -95,6 +102,30 @@ const DISCORD_BODY_CAP = 256 * 1024;
 const DISCORD_UNKNOWN_MEMBER = 10007;
 const DISCORD_UNKNOWN_USER = 10013;
 
+// Problem reports from the app. The request is JSON (ProblemReport.ToJson in the app): the app keeps the log to 512 KiB
+// and the whole report under 600 KiB, so anything much past that isn't the app's.
+const REPORT_BODY_CAP = 640 * 1024;
+const REPORT_TEXT_CAP = 600 * 1024;
+const REPORT_LINE_LENGTH = 200;
+const REPORT_HEAD = "Scarlett problem report\n";
+const REPORT_CATEGORIES = {
+  crash: "Crash",
+  controls: "Controls",
+  power: "Power and battery",
+  library: "Library and store",
+  display: "Display",
+  other: "Other",
+};
+const REPORT_INSTALL_RE = /^[0-9a-f]{32}$/;
+// SR- and five of 32 characters with no 0, O, 1 or I, so it reads back the same from a screen.
+const REPORT_ID_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const REPORT_ID_LENGTH = 5;
+// One a minute from one install, a few from one network (a household, a café).
+const REPORT_INSTALL_PER_MINUTE = 1;
+const REPORT_NETWORK_PER_MINUTE = 3;
+const REPORT_POST_TIMEOUT_MS = 8000;
+const DISCORD_SUPPRESS_EMBEDS = 1 << 2;
+
 const OIDC_ISSUER = "https://token.actions.githubusercontent.com";
 const OIDC_JWKS_URL = OIDC_ISSUER + "/.well-known/jwks";
 const DISCORD_API = "https://discord.com/api/v10";
@@ -136,6 +167,13 @@ const SAY = {
   method: "That isn't something this address does.",
   notConfigured: "The upload service isn't set up yet.",
   unexpected: "Something went wrong on the upload service. Try again in a few minutes.",
+  reportsOff: "Problem reports aren't set up on this service.",
+  reportInvalid: "The report wasn't what the service expects.",
+  reportTooLarge: "The report is larger than the service takes.",
+  reportMinute: "A report was sent less than a minute ago. Wait a minute.",
+  reportDay: "This install has sent as many reports as it can today.",
+  reportTotal: "The service has taken as many reports as it can today.",
+  reportUnreachable: "The report couldn't be posted. Try again later.",
 };
 
 // Module memory, kept between requests on the same isolate. Every entry has an expiry.
@@ -152,6 +190,8 @@ const worker = {
     if (path === "/login" || path === "/callback") {
       return guard(c, () => (path === "/login" ? login(c) : callback(c)));
     }
+    // From the app, not from a page: no CORS, no session.
+    if (path === "/report") return guard(c, () => reportRoute(c));
     if (path === "/published" || path === "/declined" || path.startsWith("/intake/")) {
       return guard(c, () => workflowRoute(c));
     }
@@ -223,6 +263,10 @@ function config(env) {
     total: count("DAILY_TOTAL"),
     drafts: count("DAILY_DRAFTS"),
     minAgeDays: count("MIN_ACCOUNT_AGE_DAYS"),
+    reportChannelId: discordId("REPORT_CHANNEL_ID"),
+    reportsPerInstall: count("REPORTS_PER_INSTALL"),
+    reportsPerNetwork: count("REPORTS_PER_NETWORK"),
+    reportsTotal: count("REPORTS_TOTAL"),
   };
 }
 
@@ -608,6 +652,8 @@ function configAnswer(c) {
     caps: { theme: CAPS.theme, shot: CAPS.shot, shots: CAPS.shots },
     // Whether the page should mention the Creator role at all.
     creator_role: creatorSettings(c) !== null,
+    // Whether POST /report has a bot and a channel to post to.
+    reports: reportSettings(c) !== null,
   });
 }
 
@@ -1313,6 +1359,157 @@ async function discordBot(c, settings, method, path) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Problem reports from the app
+//
+// Settings → Updates and about → Report a problem in Scarlett sends one report: the kind of problem, the player's line,
+// the version, channel, device and Windows build, and the report itself (those facts and the end of the log, scrubbed
+// on the device and shown to the player before they press Send). It is posted at once to a private channel as one
+// message with the report attached as a file, and the answer is its ID. Nothing of it is stored: what is written is
+// the day's counts, named by keyed hashes of the install's random key and of the network address, cleared with the
+// other counts after two days. The log line for a report is its ID and how the post went.
+
+// The bot and the channel, or null when reports are off: it needs the bot token and REPORT_CHANNEL_ID.
+function reportSettings(c) {
+  const token = typeof c.env.DISCORD_BOT_TOKEN === "string" ? c.env.DISCORD_BOT_TOKEN.trim() : "";
+  if (token.length < 16 || !c.cfg.reportChannelId) return null;
+  return { token, channel: c.cfg.reportChannelId };
+}
+
+async function reportRoute(c) {
+  if (c.request.method !== "POST") return notAllowed();
+  const settings = reportSettings(c);
+  if (!settings) throw new Refusal(503, "not-configured", SAY.reportsOff);
+  const text = await readCappedText(c.request, REPORT_BODY_CAP);
+  if (text === null) throw new Refusal(413, "too-large", SAY.reportTooLarge);
+  let body = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    // read as invalid below
+  }
+  const report = validateReport(body);
+
+  // Counted before the post, so two sends at the same moment can't both pass a limit of one; given back when the post
+  // fails, so the player can send it again at once.
+  const ownerKey = secret(c, "OWNER_KEY");
+  const install = (await hmac(ownerKey, "report-install:" + report.install)).slice(0, 32);
+  const network = (await hmac(ownerKey, "report-network:" + (c.request.headers.get("CF-Connecting-IP") || "unknown"))).slice(0, 32);
+  const minute = Math.floor(c.now() / 60000);
+  const counted = await consume(c, [
+    { name: `rmin:${install}:${minute}`, limit: REPORT_INSTALL_PER_MINUTE },
+    { name: `rminnet:${network}:${minute}`, limit: REPORT_NETWORK_PER_MINUTE },
+    { name: `report:${install}`, limit: c.cfg.reportsPerInstall },
+    { name: `reportnet:${network}`, limit: c.cfg.reportsPerNetwork },
+    { name: "report:all", limit: c.cfg.reportsTotal },
+  ]);
+  if (!counted.ok) {
+    const over = counted.over;
+    const [code, message, wait] = over.startsWith("rmin")
+      ? ["limit-minute", SAY.reportMinute, 60 - Math.floor((c.now() / 1000) % 60)]
+      : over === "report:all"
+        ? ["limit-total", SAY.reportTotal, secondsToNextDay(c)]
+        : ["limit-day", SAY.reportDay, secondsToNextDay(c)];
+    return json(429, { error: code, message }, { "Retry-After": String(wait) });
+  }
+
+  const id = reportId();
+  const status = await postReport(c, settings, report, id);
+  // Only the ID and Discord's status: never the report, the player's line or a hash.
+  console.log("upload service: report", id, status);
+  if (status < 200 || status >= 300) {
+    await giveBack(c, counted.day, counted.raised);
+    return errorJson(502, "unreachable", SAY.reportUnreachable);
+  }
+  return json(200, { id });
+}
+
+function secondsToNextDay(c) {
+  const now = c.now();
+  const next = new Date(now);
+  next.setUTCHours(24, 0, 0, 0);
+  return Math.max(1, Math.ceil((next.getTime() - now) / 1000));
+}
+
+// The request's fields as the post uses them, or a 400. Text fields are one line, without control characters.
+function validateReport(body) {
+  const invalid = () => new Refusal(400, "invalid", SAY.reportInvalid);
+  if (!body || typeof body !== "object" || Array.isArray(body) || body.v !== 1) throw invalid();
+  const { install, category, line, version, channel, device, windows, report } = body;
+  if (typeof install !== "string" || !REPORT_INSTALL_RE.test(install)) throw invalid();
+  if (typeof category !== "string" || !Object.hasOwn(REPORT_CATEGORIES, category)) throw invalid();
+  if (typeof line !== "string" || Array.from(line).length > REPORT_LINE_LENGTH) throw invalid();
+  if (typeof version !== "string" || version.length > MAX_VERSION_LENGTH || !VERSION_RE.test(version)) throw invalid();
+  if (channel !== "stable" && channel !== "experimental") throw invalid();
+  if (typeof device !== "string" || device.trim() === "" || Array.from(device).length > 100) throw invalid();
+  if (typeof windows !== "string" || windows.trim() === "" || Array.from(windows).length > 60) throw invalid();
+  if (typeof report !== "string" || !report.startsWith(REPORT_HEAD)) throw invalid();
+  // A character is at most three bytes: most reports are counted without encoding them (the free plan's CPU time).
+  if (report.length > REPORT_TEXT_CAP || (report.length * 3 > REPORT_TEXT_CAP && encoder.encode(report).length > REPORT_TEXT_CAP)) {
+    throw new Refusal(413, "too-large", SAY.reportTooLarge);
+  }
+  return { install, category, line: oneLine(line), version, channel, device: oneLine(device), windows: oneLine(windows), report };
+}
+
+function oneLine(text) {
+  return String(text).replace(CONTROL_CHARACTERS, " ").replace(/\s+/g, " ").trim();
+}
+
+// C0 and C1 controls, and the line and paragraph separators (U+2028, U+2029), which would end a line in a post.
+const CONTROL_CHARACTERS = new RegExp("[\\x00-\\x1f\\x7f-\\x9f" + String.fromCharCode(0x2028, 0x2029) + "]", "g");
+
+// Shown as typed, never read as Discord formatting: every character Discord's markdown reacts to is escaped. Mentions
+// can't ping anyone either way (allowed_mentions is empty).
+function asText(text) {
+  return oneLine(text).replace(/[\\`*_~|<>[\]()#@:-]/g, (ch) => "\\" + ch);
+}
+
+function reportId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(REPORT_ID_LENGTH));
+  // 32 characters: a byte's low five bits pick one with no bias.
+  return "SR-" + Array.from(bytes, (b) => REPORT_ID_ALPHABET[b & 31]).join("");
+}
+
+// The post: the ID, the kind of problem, the player's line and the facts, with the report as SR-XXXXX.txt. Discord's
+// status, or 0 when it couldn't be reached in time.
+async function postReport(c, settings, report, id) {
+  const said = report.line ? asText(report.line) : "*(no line added)*";
+  const content = [
+    `**${id}** · ${REPORT_CATEGORIES[report.category]}`,
+    `> ${said}`,
+    `Scarlett ${asText(report.version)} · ${report.channel === "experimental" ? "Experimental" : "Stable"} · ${asText(report.device)} · Windows ${asText(report.windows)}`,
+  ].join("\n");
+  const form = new FormData();
+  form.append("payload_json", JSON.stringify({
+    content: Array.from(content).slice(0, 2000).join(""),
+    allowed_mentions: { parse: [] },
+    flags: DISCORD_SUPPRESS_EMBEDS,
+    attachments: [{ id: 0, filename: `${id}.txt` }],
+  }));
+  form.append("files[0]", new Blob([report.report], { type: "text/plain; charset=utf-8" }), `${id}.txt`);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REPORT_POST_TIMEOUT_MS);
+  try {
+    const response = await c.fetch(`${DISCORD_API}/channels/${settings.channel}/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bot " + settings.token,
+        "User-Agent": `DiscordBot (https://github.com/${c.cfg.repository}, 1)`,
+      },
+      body: form,
+      signal: controller.signal,
+    });
+    // The answer's body isn't needed; read and drop it so the connection is let go.
+    await readCappedText(response, DISCORD_BODY_CAP).catch(() => null);
+    return response.status;
+  } catch {
+    return 0;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Starting the workflow as the GitHub App
 
 async function githubCall(c, method, path, bearer, body) {
@@ -1810,4 +2007,6 @@ worker.__test = {
   context,
   TAGS,
   CAPS,
+  reportId,
+  asText,
 };
