@@ -59,9 +59,13 @@ jobs:
             git worktree add --quiet --detach "$pages"
             git -C "$pages" checkout --quiet --orphan gh-pages
           fi
+          # The times to beat are times.yml's to change: the file stays as it is.
+          times="$RUNNER_TEMP/time-to-beat.json"
+          if [ -f "$pages/v1/time-to-beat.json" ]; then cp "$pages/v1/time-to-beat.json" "$times"; fi
           git -C "$pages" rm -rf --quiet --ignore-unmatch .
           git -C "$pages" clean -fdxq
           cp -R "$RUNNER_TEMP/site/." "$pages/"
+          if [ -f "$times" ]; then mkdir -p "$pages/v1" && cp "$times" "$pages/v1/time-to-beat.json"; fi
           git -C "$pages" add --all
           if git -C "$pages" diff --cached --quiet; then
             echo "Nothing changed."
@@ -69,7 +73,12 @@ jobs:
           fi
           git -C "$pages" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit --quiet -m "Publish $SEQUENCE from ${COMMIT:0:12}"
-          git -C "$pages" push --quiet origin gh-pages
+          # times.yml may have pushed meanwhile: its one file is none of this commit's.
+          git -C "$pages" push --quiet origin gh-pages || {
+            git -C "$pages" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              pull --quiet --rebase origin gh-pages
+            git -C "$pages" push --quiet origin gh-pages
+          }
 
   tell-upload-service:
     name: Tell the upload service

@@ -21,6 +21,18 @@ Nothing is published from here by hand. When a pull request is merged, a workflo
 
 Scarlett's website draws its gallery from that file.
 
+## Times to beat (not switched on)
+
+`times.yml` can make one more file, `/v1/time-to-beat.json`: how long games take, from [IGDB](https://www.igdb.com), for Scarlett's game pages. Every Scarlett downloads the same file and looks games up on the device. It waits for IGDB's written permission, and does nothing until all of this is there:
+
+1. IGDB's yes, in writing.
+2. A Twitch account with two-factor sign-in, and a confidential application of it at dev.twitch.tv.
+3. Its client ID and secret as the secrets `IGDB_CLIENT_ID` and `IGDB_CLIENT_SECRET` of this repository's Actions.
+4. The repository variable `TIMES_TO_BEAT` set to `trial`. Run **Times to beat** by hand, read its log (it names the systems IGDB calls by another name than `tools/cat/times.py` expects) and look at the file kept with the run. Nothing is published yet. If GitHub has switched the schedule off, as it does after 60 days without activity here, the Actions tab offers to switch it on again.
+5. The variable set to `true`. From then on it runs and publishes once a day, about 70 to 120 requests, and commits when anything in the file changed, which will be most days.
+
+To take the times away again: set the variable to anything else and replace the file on `gh-pages` with `{"format":1,"games":[]}`.
+
 ## Sending a theme
 
 Themes are sent on Scarlett's website: <https://eltarras.github.io/scarlett/themes/upload.html>. Uploading there opens soon. Every theme is checked here with the same code Scarlett's import uses, and a person looks at it before it is listed.

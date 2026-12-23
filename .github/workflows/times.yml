@@ -1,0 +1,100 @@
+# Once a day, IGDB's times to beat as one file on gh-pages, /v1/time-to-beat.json (README.md, "Times to beat").
+# Off until the repository variable TIMES_TO_BEAT is "trial" (the file is made, and kept with the run) or "true" (it is
+# published too): otherwise both jobs are skipped, and nothing is asked of IGDB. Two jobs:
+#   make   holds the key and can only read the repository.
+#   save   can write, and holds no key: it puts the file on gh-pages and touches nothing else there.
+# When a step fails the file published stays as it is.
+name: Times to beat
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# Not publish.yml's group, though both commit to gh-pages: joining it would cancel a publish that waits its turn.
+concurrency:
+  group: times
+  cancel-in-progress: false
+
+jobs:
+  make:
+    name: Read the times
+    if: (vars.TIMES_TO_BEAT == 'true' || vars.TIMES_TO_BEAT == 'trial') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.file.outputs.changed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: The file published now
+        run: |
+          set -euo pipefail
+          git fetch --quiet --depth 1 origin gh-pages
+          git show FETCH_HEAD:v1/time-to-beat.json > "$RUNNER_TEMP/published.json" 2>/dev/null || rm -f "$RUNNER_TEMP/published.json"
+
+      # Standard library only: no setup, nothing installed beside the key.
+      - name: Make the file
+        env:
+          IGDB_CLIENT_ID: ${{ secrets.IGDB_CLIENT_ID }}
+          IGDB_CLIENT_SECRET: ${{ secrets.IGDB_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          python3 tools/catalogue.py times --out "$RUNNER_TEMP/out/time-to-beat.json" --published "$RUNNER_TEMP/published.json"
+
+      - name: Did it change?
+        id: file
+        run: |
+          if [ -f "$RUNNER_TEMP/out/time-to-beat.json" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+
+      - if: steps.file.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: times
+          path: ${{ runner.temp }}/out/time-to-beat.json
+          if-no-files-found: error
+          retention-days: 7
+
+  save:
+    name: Publish them
+    needs: make
+    if: vars.TIMES_TO_BEAT == 'true' && needs.make.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: gh-pages
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: times
+          path: ${{ runner.temp }}/times
+
+      - name: Commit it to gh-pages
+        run: |
+          set -euo pipefail
+          jq -e '.format == 1 and (.games | type == "array")' "$RUNNER_TEMP/times/time-to-beat.json" > /dev/null
+          # Again from the newest gh-pages when publish.yml pushed meanwhile.
+          for _ in 1 2 3; do
+            git fetch --quiet --depth 1 origin gh-pages
+            git reset --quiet --hard FETCH_HEAD
+            mkdir -p v1
+            cp "$RUNNER_TEMP/times/time-to-beat.json" v1/time-to-beat.json
+            git add v1/time-to-beat.json
+            if git diff --cached --quiet; then echo "Nothing changed."; exit 0; fi
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit --quiet -m "Times to beat, $(jq '.games | length' v1/time-to-beat.json) games"
+            if git push --quiet origin HEAD:gh-pages; then exit 0; fi
+          done
+          echo "gh-pages kept changing."
+          exit 1
