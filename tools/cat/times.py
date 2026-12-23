@@ -10,6 +10,7 @@ import http.client
 import json
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -163,6 +164,13 @@ def minutes(row):
     return [max(1, (value + 30) // 60) if value else 0 for value in seconds]
 
 
+def name_key(name):
+    """A name as Scarlett compares it (LaunchBoxMetadataIndex.NormalizeKey), near enough to tell which two are one."""
+    kept = "".join(c for c in name.replace("&", "and") if c.isalnum())
+    plain = unicodedata.normalize("NFKD", kept).casefold()
+    return "".join(c for c in plain if c.isalnum())
+
+
 def build(times, games, copies, modes, platforms, say=print):
     """The file's games from IGDB's rows."""
     wanted_modes = {row.get("id") for row in modes if row.get("slug") in MODES}
@@ -191,6 +199,21 @@ def build(times, games, copies, modes, platforms, say=print):
         if shape.fullmatch(uid):
             ids.setdefault(row.get("game"), {}).setdefault(store, set()).add(uid)
 
+    # What two games with a time share says neither: found out before any is left out, or the one left out would lend its
+    # name or ID to the other.
+    def keys(game):
+        row = about.get(game, {})
+        name = " ".join(row["name"].split()) if isinstance(row.get("name"), str) else ""
+        on = {systems[p] for p in row.get("platforms") or [] if p in systems}
+        return ([("id", store, uid) for store, uids in ids.get(game, {}).items() for uid in uids]
+                + [("name", s, name_key(name)) for s in on if name])
+
+    seen = {}
+    for game in {_whole(row.get("game_id")) for row in times}:
+        for key in keys(game):
+            seen.setdefault(key, set()).add(game)
+    shared = {key for key, those in seen.items() if len(those) > 1}
+
     made, online, unmatched = [], 0, 0
     for game in sorted(known):
         its, players = known[game]
@@ -202,14 +225,16 @@ def build(times, games, copies, modes, platforms, say=print):
             online += 1
             continue
         item = {}
-        on = sorted({systems[p] for p in row.get("platforms") or [] if p in systems})
-        name = row.get("name")
-        if on and isinstance(name, str) and name.strip():
-            item["name"] = " ".join(name.split())
+        mine = [key for key in keys(game) if key not in shared]
+        name = " ".join(row["name"].split()) if isinstance(row.get("name"), str) else ""
+        on = sorted(key[1] for key in mine if key[0] == "name")
+        if on:
+            item["name"] = name
         item["times"], item["players"] = its, players
         for store, _ in STORES.values():
-            if ids.get(game, {}).get(store):
-                item[store] = sorted(ids[game][store])
+            uids = sorted(key[2] for key in mine if key[:2] == ("id", store))
+            if uids:
+                item[store] = uids
         if "name" in item:
             item["systems"] = on
         if len(item) == 2:
@@ -241,8 +266,9 @@ def games_in(data):
 
 
 def collect(igdb, say=print):
-    times = igdb.all("game_time_to_beats", "game_id,hastily,normally,completely,count", f"count >= {FEWEST_PLAYERS}")
-    wanted = sorted({_whole(row.get("game_id")) for row in times if minutes(row)} - {0})
+    # Those not worth showing too: they can share a name or an ID with one that is.
+    times = igdb.all("game_time_to_beats", "game_id,hastily,normally,completely,count")
+    wanted = sorted({_whole(row.get("game_id")) for row in times} - {0})
     games = igdb.of("games", "name,platforms,game_modes", "id", wanted)
     sources = ",".join(str(source) for source in STORES)
     copies = igdb.of("external_games", "game,uid,external_game_source", "game", wanted, f"external_game_source = ({sources})")

@@ -132,6 +132,12 @@ class RulesTest(unittest.TestCase):
         made = build([row(1)], [game(1, " Super  Mario World ", platforms=(SNES, SFAM, 6))], [])
         self.assertEqual(made, [{"name": "Super Mario World", "times": [600, 1200, 1800], "players": 5, "systems": ["snes"]}])
 
+    def test_what_two_games_share_finds_neither_even_when_one_is_left_out(self):
+        games = [game(1, "Aladdin", platforms=(SNES,)), game(2, "ALADDIN!", platforms=(SNES,)), game(3, "Other", platforms=(SNES,))]
+        made = build([row(1), row(2, count=1), row(3)], games, [copy(1, 1, "10"), copy(2, 1, "20"), copy(2, 5, "7"), copy(3, 5, "7")])
+        self.assertEqual(made, [{"times": [600, 1200, 1800], "players": 5, "steam": ["10"]},
+                                {"name": "Other", "times": [600, 1200, 1800], "players": 5, "systems": ["snes"]}])
+
     def test_a_game_nothing_can_match_is_left_out(self):
         self.assertEqual(build([row(1), row(2)], [game(1)], []), [])
 
