@@ -10,6 +10,7 @@ The Scarlett catalogue's tools, one command each:
   check-tree    whether the repository holds together
   check-pr      a pull request made by hand
   build-site    the published index and files
+  times         IGDB's times to beat, as the file Scarlett downloads
   add           prepare + apply on local files, for the owner and hand-made pull requests
 
 The checkers come from CATALOGUE_CHECKERS (see tools/build_checkers.py).
@@ -191,6 +192,18 @@ def cmd_add(args):
     return 0
 
 
+def cmd_times(args):
+    from cat.times import Igdb, write
+    published = None
+    if args.published and os.path.isfile(args.published):
+        with open(args.published, "rb") as file:
+            published = file.read()
+    # From the environment only: an argument would be in the process list and the log.
+    igdb = Igdb(os.environ.get("IGDB_CLIENT_ID"), os.environ.get("IGDB_CLIENT_SECRET"))
+    write(igdb, args.out, published, args.least)
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="catalogue.py", description="The Scarlett catalogue's tools.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -255,6 +268,12 @@ def build_parser():
     p.add_argument("--sequence", type=int, required=True)
     p.add_argument("--commit")
     p.set_defaults(run=cmd_build_site)
+
+    p = commands.add_parser("times", help="make the times to beat file from IGDB")
+    p.add_argument("--out", required=True, help="where to write it; not written when nothing changed")
+    p.add_argument("--published", help="the file published now, to compare with")
+    p.add_argument("--least", type=_positive_int, default=1000, help="refuse a file with fewer games")
+    p.set_defaults(run=cmd_times)
 
     p = commands.add_parser("add", help="check local files and add them to the repository")
     p.add_argument("--kind", choices=SUPPORTED_KINDS, required=True)
